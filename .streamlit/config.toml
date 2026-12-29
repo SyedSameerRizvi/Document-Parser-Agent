@@ -1,0 +1,20 @@
+[client]
+toolbarMode = "viewer"
+
+[browser]
+gatherUsageStats = false
+
+# Red, orange and green are kept for results, so the main colour is blue.
+[theme.light]
+primaryColor = "#2f6299"
+backgroundColor = "#f6f7f9"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1c2430"
+borderColor = "#d5dae1"
+
+[theme.dark]
+primaryColor = "#3f77b3"
+backgroundColor = "#14181f"
+secondaryBackgroundColor = "#1e242d"
+textColor = "#e6e9ee"
+borderColor = "#363e4a"

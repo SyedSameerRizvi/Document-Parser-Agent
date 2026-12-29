@@ -536,7 +536,7 @@ def check_template(doc):
             issues.append(Issue(f"The {part} '{template[part]}' is missing", f"{_pages(numbers)}, {side}",
                                 marks=[(f"page {n}, {side}", None) for n in numbers],
                                 why=f"The template needs this text at the {side} of every page. "
-                                    f"It is missing from {len(numbers)} of {len(pdf)}."))
+                                    f"It is missing from {len(numbers)} of {len(pdf)} page{'s' if len(pdf) > 1 else ''}."))
     if template["logo"] and not has_logo(pdf[0], template["logo"]):
         issues.append(Issue("The company logo is missing or is not the right one", "page 1, top",
                             why="Nothing in the top third of the first page looks like the logo in the template."))

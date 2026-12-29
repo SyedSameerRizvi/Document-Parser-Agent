@@ -33,8 +33,9 @@ Then start the app:
 streamlit run app.py
 ```
 
-Upload files from `samples/` to try it. **Show document** opens a file next to its results, with each issue marked in red
-and numbered to match the list. Items to review are orange. **Clear** removes the files and results. Each issue also
+Upload files from `samples/` to try it. Click a file in the list to open it next to its results, with each issue marked in red
+and numbered to match the list. Items to review are orange. **Clear** removes the files and results, and the
+button at the top right switches between light and dark mode. Each issue also
 says why it is a problem.
 
 The `good` files pass. The others fail, each for its own reasons:
