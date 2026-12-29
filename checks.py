@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import json
 import re
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -16,13 +17,14 @@ import openpyxl
 import pymupdf
 from lxml import etree
 from openpyxl.utils import get_column_letter
-from PIL import Image
+from PIL import Image, ImageOps
 
 HERE = Path(__file__).parent
 TEMPLATES = json.loads((HERE / "template.json").read_text(encoding="utf-8"))
 EXTENSIONS = {"pdf": "PDF", "png": "PNG", "jpg": "JPG", "jpeg": "JPG", "docx": "DOCX", "xlsx": "XLSX", "csv": "CSV"}
 MAX_SCANNED_PAGES = 50
 MAX_UNZIPPED = 200_000_000
+file_lock = threading.Lock()  # PyMuPDF can't be used by two threads at once
 UTF16_MARKS = (b"\xff\xfe", b"\xfe\xff")
 # Libraries write these as the "author"; they are not a person or company.
 TOOL_AUTHORS = {"openpyxl", "python-docx", "anonymous", "unspecified", "user"}
@@ -33,6 +35,10 @@ class Issue:
     problem: str
     where: str
     certain: bool = True  # False = shown as "needs review", does not fail the document
+    marks: list = None  # [(where, text to highlight or None)] for the preview
+
+    def __post_init__(self):
+        self.marks = self.marks or [(self.where, None)]
 
 
 @dataclass
@@ -42,7 +48,9 @@ class Document:
     data: bytes = b""
     issues: list = field(default_factory=list)
     lines: list = field(default_factory=list)  # (where, text)
-    images: list = field(default_factory=list)  # (where, image bytes) still to be read by the model
+    images: list = field(default_factory=list)  # (where, image bytes) whose text has to be read
+    areas: dict = field(default_factory=dict)  # which part of its page a picture covers, as fractions
+    boxes: list = field(default_factory=list)  # (where, text, picture, box as fractions) for text read from images
     sheets: dict = field(default_factory=dict)  # sheet name -> rows
     properties: dict = field(default_factory=dict)  # title / author stored in the file
     incomplete: list = field(default_factory=list)  # reasons why some checks could not run
@@ -124,7 +132,10 @@ def _load_pdf(doc):
         if pictures:
             scanned += 1
             if scanned <= MAX_SCANNED_PAGES:
-                doc.images += [(where, page.get_pixmap(dpi=150, clip=clip).tobytes("png")) for where, clip in pictures]
+                for where, clip in pictures:
+                    doc.images.append((where, page.get_pixmap(dpi=150, clip=clip).tobytes("png")))
+                    w, h = page.rect.width, page.rect.height
+                    doc.areas[where] = (clip.x0 / w, clip.y0 / h, clip.x1 / w, clip.y1 / h)
     if scanned > MAX_SCANNED_PAGES:
         doc.incomplete.append(f"Only the first {MAX_SCANNED_PAGES} of {scanned} scanned pages were read")
 
@@ -134,7 +145,12 @@ def _load_image(doc):
     image.load()
     if all(low == high for low, high in image.convert("RGB").getextrema()):
         return  # one flat colour: nothing in it
-    doc.images.append(("image", doc.data))
+    if image.getexif().get(0x0112, 1) != 1:  # a phone photo stored sideways
+        buffer = io.BytesIO()
+        ImageOps.exif_transpose(image).convert("RGB").save(buffer, "PNG")
+        doc.images.append(("image", buffer.getvalue()))
+    else:
+        doc.images.append(("image", doc.data))
 
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -388,12 +404,14 @@ def check_expiry(doc, today=None):
     today = today or dt.date.today()
     issues = []
     for where, date, certain in expiry_dates(doc):
+        line = next((text for place, text in doc.lines if place == where and date.raw in _tidy(text)), None)
+        marks = [(where, date.raw if line and date.raw in line else line)]
         if date.value < today:
             issues.append(Issue(f"Expired: '{date.raw}' ({date.value:%d %B %Y}) has passed" if certain else
-                                f"'{date.raw}' has passed. Check whether it is an expiry date", where, certain))
+                                f"'{date.raw}' has passed. Check whether it is an expiry date", where, certain, marks))
         if date.ambiguous and certain:
             issues.append(Issue(f"'{date.raw}' could be read two ways. It was read day first, as "
-                                f"{date.value:%d %B %Y}", where, certain=False))
+                                f"{date.value:%d %B %Y}", where, False, marks))
     return issues
 
 
@@ -439,7 +457,7 @@ def check_template(doc):
     headings = {}
     for position, (where, text) in enumerate(doc.lines):
         # The last match wins, so a contents list at the front does not count as the real section.
-        headings[_plain(HEADING_NUMBER.sub("", text))] = (position, where)
+        headings[_plain(HEADING_NUMBER.sub("", text))] = (position, where, text)
     template = _pick_template(headings)
     present = []
     for section in template["sections"]:
@@ -447,12 +465,13 @@ def check_template(doc):
             present.append((*headings[_plain(section)], section))
         else:
             issues.append(Issue(f"Section '{section}' is missing", "whole document"))
-    actual = [section for _, _, section in sorted(present)]
-    expected = [section for _, _, section in present]
+    actual = [section for *_, section in sorted(present)]
+    expected = [section for *_, section in present]
     if actual != expected:
-        page = next(where for (_, where, s), a in zip(sorted(present), expected) if s != a)
+        moved = [(where, text) for (_, where, text, section), right in zip(sorted(present), expected) if section != right]
+        page = moved[0][0]
         issues.append(Issue(f"Sections are in the wrong order: found {', '.join(actual)}; "
-                            f"expected {', '.join(expected)}", page.split(",")[0]))
+                            f"expected {', '.join(expected)}", page.split(",")[0], marks=moved))
 
     pdf = pymupdf.open(stream=doc.data, filetype="pdf")
     for number, page in enumerate(pdf, 1):
@@ -487,7 +506,8 @@ def check_drafts(doc):
     issues, comment_at = [], {}
     for where, paragraph in _paragraphs(doc):
         for match in PLACEHOLDER.finditer(_text(paragraph)):
-            issues.append(Issue(f"Placeholder text '{match.group()}' was left in", where))
+            issues.append(Issue(f"Placeholder text '{match.group()}' was left in", where,
+                                marks=[(where, match.group())]))
         for mark in _own(paragraph, "commentRangeStart", "commentReference"):
             comment_at.setdefault(mark.get(W + "id"), where)
         for tag, action, text_tag in (("ins", "added", "t"), ("del", "deleted", "delText"),
@@ -496,7 +516,7 @@ def check_drafts(doc):
                 text = _text(change, text_tag)
                 who = change.get(W + "author") or "unknown"
                 detail = f"{action} '{text[:60]}'" if text else f"{action} a paragraph break"
-                issues.append(Issue(f"Tracked change not accepted: {who} {detail}", where))
+                issues.append(Issue(f"Tracked change not accepted: {who} {detail}", where, marks=[(where, text or None)]))
         if _own(paragraph, "rPrChange", "pPrChange"):
             issues.append(Issue("Tracked formatting change not accepted", where))
     for area, root in _parts(doc):
