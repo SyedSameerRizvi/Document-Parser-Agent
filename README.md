@@ -33,7 +33,8 @@ Then start the app:
 streamlit run app.py
 ```
 
-Upload files from `samples/` to try it.
+Upload files from `samples/` to try it. **Show document** opens a file next to its results, with each issue marked in red
+and numbered to match the list. Items to review are orange. **Clear** removes the files and results.
 
 ## What it checks
 
@@ -96,6 +97,7 @@ with a missing detail. Each document was read twice.
 
 ```
 python -m pytest tests/test_checks.py     (fast, no API key needed)
+python -m pytest tests/test_preview.py    (fast, checks the highlighting)
 python -m pytest tests/test_live.py       (runs the real agent on every sample)
 ```
 
@@ -109,4 +111,6 @@ python -m pytest tests/test_live.py       (runs the real agent on every sample)
 - NVIDIA's image models were not working when this was built (December 2026), so those two image backups have only been
   tested with simulated replies.
 - NVIDIA's free API allows a limited number of requests per minute. The app waits and tries again when it is reached.
+- Word files are shown as simple text next to the results, without their full layout. For long files, the view shows up to
+  20 PDF pages or 300 spreadsheet rows, starting with those that have issues.
 - Only the first 50 scanned pages of a PDF are read. If there are more, the result is Incomplete.

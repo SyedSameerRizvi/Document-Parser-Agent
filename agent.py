@@ -28,7 +28,6 @@ MAX_CHARS = 200_000
 IMAGE_TIMEOUT = 15
 RETRY_IMAGES_AFTER = 600  # seconds to leave the image models alone after they fail
 _images_down_until = 0.0
-_file_lock = threading.Lock()  # PyMuPDF can't be used by two threads at once
 _reader_lock = threading.Lock()
 _reader = None
 
@@ -156,7 +155,7 @@ def _ask(clients, models=TEXT_MODELS, **request):
 
 
 def _read_locally(data):
-    """[(text, position)] using RapidOCR, which runs on this computer."""
+    """[(text, position, box)] using RapidOCR, which runs on this computer. Boxes are fractions of the image."""
     global _reader
     try:
         with _reader_lock:
@@ -169,17 +168,18 @@ def _read_locally(data):
         raise AgentError(f"The image could not be read ({type(error).__name__})") from error
     lines = []
     for text, box in zip(found.txts or (), found.boxes if found.boxes is not None else ()):
-        x = sum(float(point[0]) for point in box) / len(box) / width
-        y = sum(float(point[1]) for point in box) / len(box) / height
+        xs, ys = [float(point[0]) / width for point in box], [float(point[1]) / height for point in box]
+        x, y = sum(xs) / len(xs), sum(ys) / len(ys)
         across = "left" if x < 1 / 3 else "right" if x > 2 / 3 else "centre"
         # Camera stamps such as "12 11 2024" are often read without their gaps.
         text = re.sub(r"^\s*(\d{2})\s?(\d{2})\s?((?:19|20)\d{2})\s*$", r"\1/\2/\3", text)
-        lines.append((text, f"{'top' if y < 1 / 3 else 'bottom' if y > 2 / 3 else 'middle'} {across}"))
+        lines.append((text, f"{'top' if y < 1 / 3 else 'bottom' if y > 2 / 3 else 'middle'} {across}",
+                      (min(xs), min(ys), max(xs), max(ys))))
     return lines
 
 
 def _read_with_model(clients, data):
-    """[(text, position)] using a vision model. Raises AgentError if none can read images at the moment."""
+    """[(text, position, None)] using a vision model, which gives no exact boxes. Raises AgentError if none can read images at the moment."""
     global _images_down_until
     if time.time() < _images_down_until:
         raise AgentError("The image models were not available a few minutes ago")
@@ -197,7 +197,7 @@ def _read_with_model(clients, data):
         raise
     try:
         found = json.loads(re.search(r"\{.*\}", text, re.S).group())
-        return [(str(line["text"]), str(line.get("position") or "position unknown"))
+        return [(str(line["text"]), str(line.get("position") or "position unknown"), None)
                 for line in found["lines"] if str(line["text"]).strip()]
     except (AttributeError, ValueError, KeyError, TypeError) as error:
         raise AgentError("The model's reading of the image was not usable") from error
@@ -212,11 +212,11 @@ def _quarters(data):
         crop = image.crop((int(box[0] * w), int(box[1] * h), int(box[2] * w), int(box[3] * h)))
         buffer = io.BytesIO()
         crop.resize((crop.width * 2, crop.height * 2) if max(crop.size) < 800 else crop.size).save(buffer, "PNG")
-        yield name, buffer.getvalue()
+        yield name, box, buffer.getvalue()
 
 
 def _has_date(lines):
-    return any(checks.find_dates(text) for text, _ in lines)
+    return any(checks.find_dates(text) for text, *_ in lines)
 
 
 def read_images(clients, doc, steps):
@@ -229,10 +229,12 @@ def read_images(clients, doc, steps):
             lines = _read_with_model(clients, data)
         if doc.kind in ("PNG", "JPG") and not _has_date(lines):
             steps.append("No date found, so looked again at four enlarged parts of the image")
-            for part, crop in _quarters(data):
+            for part, (left, top, right, bottom), crop in _quarters(data):
                 closer = _read_locally(crop)
                 if _has_date(closer):
-                    lines += [(text, part) for text, _ in closer]
+                    w, h = right - left, bottom - top
+                    lines += [(text, part, (left + b[0] * w, top + b[1] * h, left + b[2] * w, top + b[3] * h))
+                              for text, _, b in closer]
         if doc.kind in ("PNG", "JPG") and not _has_date(lines):
             try:
                 seen = _read_with_model(clients, data)
@@ -240,7 +242,8 @@ def read_images(clients, doc, steps):
                 lines = seen if len(seen) > len(lines) or _has_date(seen) else lines
             except AgentError as error:
                 steps.append(f"Could not ask a vision model for a second look: {error}")
-        doc.lines += [(f"{where}, {position}", text) for text, position in lines]
+        doc.lines += [(f"{where}, {position}", text) for text, position, _ in lines]
+        doc.boxes += [(f"{where}, {position}", text, where, box) for text, position, box in lines if box]
         if not lines and re.fullmatch(r"page \d+", where):
             doc.incomplete.append(f"No text could be read from {where}, which is a scan")
     if doc.kind == "PDF":  # put scanned pages back between the typed ones
@@ -350,23 +353,25 @@ def judge(clients, doc, findings):
         if answer != "NO":
             verdict = "Conflicting" if answer == "YES" else "Possibly conflicting"
             issues.append(Issue(f"{verdict} {conflict.get('what', 'details')}: '{first}' and '{second}'",
-                                " and ".join(dict.fromkeys(places)), certain=answer == "YES"))
+                                " and ".join(dict.fromkeys(places)),
+                                answer == "YES", [(places[0], first), (places[1], second)]))
     known = {date.value for _, date, _ in checks.expiry_dates(doc)}
     for value in findings.get("expiry_dates") or []:
         for date in checks.find_dates(str(value)):
             if date.value not in known and date.value < checks.dt.date.today() and checks.locate(doc, value):
-                issues.append(Issue(f"'{value}' may be an expiry date that has passed", checks.locate(doc, value),
-                                    certain=False))
+                where = checks.locate(doc, value)
+                issues.append(Issue(f"'{value}' may be an expiry date that has passed", where, False, [(where, value)]))
     if doc.kind == "DOCX":
         for value in findings.get("leftover_placeholders") or []:
             if checks.locate(doc, value) and not checks.PLACEHOLDER.search(str(value)):
-                issues.append(Issue(f"'{value}' may be leftover draft text", checks.locate(doc, value), certain=False))
+                where = checks.locate(doc, value)
+                issues.append(Issue(f"'{value}' may be leftover draft text", where, False, [(where, value)]))
     return issues
 
 
 def check_document(name, data, clients=None):
     """Checks one file and returns the report the task asks for."""
-    with _file_lock:
+    with checks.file_lock:
         doc = checks.load(name, data)
     steps, results = [], {}
     issues = list(doc.issues)
@@ -374,7 +379,7 @@ def check_document(name, data, clients=None):
     def run_check(check):
         if check not in results:
             try:
-                with _file_lock:
+                with checks.file_lock:
                     results[check] = checks.CHECKS[doc.kind][check](doc)
             except Exception as error:  # one odd file must not stop the others, or pass unchecked
                 results[check] = []
@@ -401,7 +406,7 @@ def check_document(name, data, clients=None):
             issues += found
         issues += ai_issues
     failed = any(issue.certain for issue in issues)
-    return {"file_name": name, "file_type": doc.kind,
+    return {"document": doc, "file_name": name, "file_type": doc.kind,
             "result": "Fail" if failed else "Incomplete" if doc.incomplete else "Pass",
             "issues": [i for i in issues if i.certain], "needs_review": [i for i in issues if not i.certain],
             "incomplete": doc.incomplete, "steps": steps}
