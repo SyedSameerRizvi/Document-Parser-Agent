@@ -1,0 +1,696 @@
+"""Opens documents and runs every check that has one exact answer. No AI in this file."""
+import calendar
+import csv
+import datetime as dt
+import io
+import json
+import re
+import zipfile
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+import cv2
+import numpy as np
+import openpyxl
+import pymupdf
+from lxml import etree
+from openpyxl.utils import get_column_letter
+from PIL import Image
+
+HERE = Path(__file__).parent
+TEMPLATES = json.loads((HERE / "template.json").read_text(encoding="utf-8"))
+EXTENSIONS = {"pdf": "PDF", "png": "PNG", "jpg": "JPG", "jpeg": "JPG", "docx": "DOCX", "xlsx": "XLSX", "csv": "CSV"}
+MAX_SCANNED_PAGES = 50
+MAX_UNZIPPED = 200_000_000
+UTF16_MARKS = (b"\xff\xfe", b"\xfe\xff")
+# Libraries write these as the "author"; they are not a person or company.
+TOOL_AUTHORS = {"openpyxl", "python-docx", "anonymous", "unspecified", "user"}
+
+
+@dataclass
+class Issue:
+    problem: str
+    where: str
+    certain: bool = True  # False = shown as "needs review", does not fail the document
+
+
+@dataclass
+class Document:
+    name: str
+    kind: str = "Unknown"
+    data: bytes = b""
+    issues: list = field(default_factory=list)
+    lines: list = field(default_factory=list)  # (where, text)
+    images: list = field(default_factory=list)  # (where, image bytes) still to be read by the model
+    sheets: dict = field(default_factory=dict)  # sheet name -> rows
+    properties: dict = field(default_factory=dict)  # title / author stored in the file
+    incomplete: list = field(default_factory=list)  # reasons why some checks could not run
+    readable: bool = True
+
+
+# ---------- opening files ----------
+
+def detect_kind(data, extension):
+    if data.lstrip()[:5] == b"%PDF-":
+        return "PDF"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "JPG"
+    if data.startswith(b"PK"):
+        try:
+            names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        except zipfile.BadZipFile:
+            return "Unknown"
+        if "word/document.xml" in names:
+            return "DOCX"
+        if "xl/workbook.xml" in names:
+            return "XLSX"
+        return "Unknown"
+    if extension == "csv" and (b"\0" not in data or data[:2] in UTF16_MARKS):
+        return "CSV"
+    return "Unknown"
+
+
+def load(name, data):
+    doc = Document(name, data=data)
+    extension = Path(name).suffix.lower().lstrip(".")
+    claimed = EXTENSIONS.get(extension)
+
+    def stop(problem):
+        doc.issues.append(Issue(problem, "whole file"))
+        doc.readable = False
+        return doc
+
+    if not claimed:
+        doc.kind = extension.upper() or "Unknown"
+        return stop("Unsupported file type. Use PDF, PNG, JPG, DOCX, XLSX or CSV")
+    if not data.strip():
+        doc.kind = claimed
+        return stop("The file is blank")
+    doc.kind = detect_kind(data, extension)
+    if doc.kind == "Unknown":
+        doc.kind = claimed
+        return stop(f"The file is damaged or is not really a {claimed} file")
+    if doc.kind != claimed:
+        doc.issues.append(Issue(f"The extension is .{extension} but the file is really a {doc.kind}", "file name"))
+    try:
+        {"PDF": _load_pdf, "PNG": _load_image, "JPG": _load_image,
+         "DOCX": _load_docx, "XLSX": _load_xlsx, "CSV": _load_csv}[doc.kind](doc)
+    except Exception as error:  # parsers raise many different errors on damaged files
+        return stop(f"The file could not be opened ({type(error).__name__})")
+    if not doc.lines and not doc.images:
+        return stop("The document is blank")
+    return doc
+
+
+def _load_pdf(doc):
+    pdf = pymupdf.open(stream=doc.data, filetype="pdf")
+    if pdf.needs_pass:
+        raise ValueError("password protected")
+    doc.properties = {k: pdf.metadata.get(k) for k in ("title", "author")}
+    scanned = 0
+    for number, page in enumerate(pdf, 1):
+        text = [line.strip() for line in page.get_text(sort=True).splitlines() if line.strip()]
+        pictures = []
+        if text:
+            doc.lines += [(f"page {number}", line) for line in text]
+            # A page can mix typed text with a scan, so large pictures are read too.
+            pictures = [(f"page {number} picture", clip) for info in page.get_image_info()
+                        if (clip := pymupdf.Rect(info["bbox"]) & page.rect).get_area() > 0.2 * page.rect.get_area()]
+        elif page.get_images() or page.get_drawings():
+            pictures = [(f"page {number}", page.rect)]
+        if pictures:
+            scanned += 1
+            if scanned <= MAX_SCANNED_PAGES:
+                doc.images += [(where, page.get_pixmap(dpi=150, clip=clip).tobytes("png")) for where, clip in pictures]
+    if scanned > MAX_SCANNED_PAGES:
+        doc.incomplete.append(f"Only the first {MAX_SCANNED_PAGES} of {scanned} scanned pages were read")
+
+
+def _load_image(doc):
+    image = Image.open(io.BytesIO(doc.data))
+    image.load()
+    if all(low == high for low, high in image.convert("RGB").getextrema()):
+        return  # one flat colour: nothing in it
+    doc.images.append(("image", doc.data))
+
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+W14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
+W15 = "{http://schemas.microsoft.com/office/word/2012/wordml}"
+
+
+def _open_zip(doc):
+    archive = zipfile.ZipFile(io.BytesIO(doc.data))
+    if sum(item.file_size for item in archive.infolist()) > MAX_UNZIPPED:
+        raise ValueError("file is too large once unzipped")
+    return archive
+
+
+def _xml(archive, name):
+    return etree.fromstring(archive.read(name), etree.XMLParser(resolve_entities=False, no_network=True))
+
+
+MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+
+
+def _parts(doc):
+    """Yields (area, XML root) for the headers, body, notes and footers of a DOCX."""
+    archive = _open_zip(doc)
+    pattern = r"word/(document|header\d*|footer\d*|footnotes|endnotes)\.xml"
+    for part in sorted(n for n in archive.namelist() if re.fullmatch(pattern, n)):
+        root = _xml(archive, part)
+        for copy in list(root.iter(MC_FALLBACK)):  # Word stores text boxes twice
+            copy.getparent().remove(copy)
+        yield re.sub(r"\d", "", Path(part).stem), root
+
+
+def _paragraphs(doc):
+    for area, root in _parts(doc):
+        for number, paragraph in enumerate(root.iter(W + "p"), 1):
+            yield (f"paragraph {number}" if area == "document" else area), paragraph
+
+
+def _own(paragraph, *tags):
+    """Matching nodes of this paragraph, without those of a text box nested inside it."""
+    return [node for node in paragraph.iter(*(W + tag for tag in tags))
+            if next(node.iterancestors(W + "p"), None) is paragraph]
+
+
+def _text(element, tag="t"):
+    spaces = {W + "tab", W + "br", W + "cr"}
+    nodes = _own(element, tag, "tab", "br", "cr") if element.tag == W + "p" else element.iter(W + tag, *spaces)
+    return "".join(" " if node.tag in spaces else node.text or "" for node in nodes).strip()
+
+
+def _add_pictures(doc, archive):
+    """Queues the pictures inside a DOCX or XLSX file to be read."""
+    names = [n for n in sorted(archive.namelist()) if re.match(r"(word|xl)/media/.", n)]
+    for number, name in enumerate(names, 1):
+        try:
+            image = Image.open(io.BytesIO(archive.read(name))).convert("RGB")
+        except Exception:  # drawing formats such as EMF
+            doc.issues.append(Issue("This picture could not be read. Check it by eye", f"picture {number}", certain=False))
+            continue
+        if min(image.size) >= 60:  # smaller ones are icons
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG")
+            doc.images.append((f"picture {number}", buffer.getvalue()))
+
+
+def _load_docx(doc):
+    archive = _open_zip(doc)
+    doc.lines = [(where, _text(p)) for where, p in _paragraphs(doc) if _text(p)]
+    if "docProps/core.xml" in archive.namelist():
+        for node in _xml(archive, "docProps/core.xml"):
+            key = {"title": "title", "creator": "author"}.get(etree.QName(node).localname)
+            if key:
+                doc.properties[key] = node.text
+    _add_pictures(doc, archive)
+
+
+def _load_xlsx(doc):
+    _add_pictures(doc, _open_zip(doc))
+    values = openpyxl.load_workbook(io.BytesIO(doc.data), data_only=True)
+    formulas = openpyxl.load_workbook(io.BytesIO(doc.data))
+    doc.properties = {"title": values.properties.title, "author": values.properties.creator}
+    for sheet in values.worksheets:
+        rows = [list(row) for row in sheet.iter_rows(min_row=1, min_col=1, values_only=True)]
+        for r, row in enumerate(formulas[sheet.title].iter_rows(min_row=1, min_col=1, values_only=True)):
+            for c, formula in enumerate(row):
+                if formula is not None and rows[r][c] is None:
+                    rows[r][c] = "(formula not calculated)"
+                    doc.incomplete.append(f"Sheet '{sheet.title}', cell {get_column_letter(c + 1)}{r + 1} holds a "
+                                          "formula with no saved result. Open and save the file in Excel first")
+        if any(not _blank(cell) for row in rows for cell in row):
+            doc.sheets[sheet.title] = rows
+    _sheet_lines(doc)
+
+
+def _load_csv(doc):
+    try:
+        text = doc.data.decode("utf-16" if doc.data[:2] in UTF16_MARKS else "utf-8-sig")
+    except UnicodeDecodeError:
+        text = doc.data.decode("cp1252")
+    try:
+        dialect = csv.Sniffer().sniff(text[:5000], ",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    rows = list(csv.reader(io.StringIO(text), dialect))
+    if any(not _blank(cell) for row in rows for cell in row):
+        doc.sheets[""] = rows
+    _sheet_lines(doc)
+
+
+def _show(cell):
+    if isinstance(cell, dt.datetime):
+        return cell.date().isoformat()
+    return "" if cell is None else str(cell).strip()
+
+
+def _blank(cell):
+    return _show(cell) == ""
+
+
+def _at(sheet, place):
+    return f"sheet '{sheet}', {place}" if sheet else place
+
+
+def _sheet_lines(doc):
+    for sheet, rows in doc.sheets.items():
+        for number, row in enumerate(rows, 1):
+            if any(not _blank(cell) for cell in row):
+                doc.lines.append((_at(sheet, f"row {number}"), " | ".join(_show(cell) for cell in row)))
+
+
+# ---------- dates ----------
+
+MONTHS = {name.lower(): i for i, name in enumerate(calendar.month_abbr) if name}
+_MONTH = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+DATE = re.compile(
+    r"(?<!\d)(?:"
+    r"(?P<y1>\d{4})[-/.](?P<m1>\d{1,2})[-/.](?P<d1>\d{1,2})"
+    r"|(?P<a>\d{1,2})\s?[-/.]\s?(?P<b>\d{1,2})\s?[-/.]\s?(?P<y2>\d{4}|\d{2})"
+    rf"|(?P<d3>\d{{1,2}})(?:st|nd|rd|th)?(?:\s+of)?[\s-]*(?P<m3>{_MONTH})[\s,'’-]*(?P<y3>\d{{4}}|\d{{2}})"
+    rf"|(?P<m4>\b{_MONTH})\s*(?P<d4>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y4>\d{{4}})"
+    rf"|(?P<m5>\b{_MONTH})\s*(?P<y5>\d{{4}})"
+    r"|(?P<m6>\d{1,2})/(?P<y6>\d{4})"
+    r")(?!\d)", re.I)
+
+
+@dataclass
+class FoundDate:
+    raw: str
+    value: dt.date
+    ambiguous: bool
+    start: int
+    end: int
+
+
+def _tidy(text):
+    """Same dashes everywhere, and card-style 'EXP 01/24' written out as 'EXP 01/2024'."""
+    text = re.sub(r"[\u2010-\u2015]", "-", text)
+    return re.sub(r"(\b(?:exp|expiry|expires|thru|until)\b\W*\d{1,2}/)(\d{2})(?![\d/])", r"\g<1>20\2", text, flags=re.I)
+
+
+def find_dates(text):
+    """Every date in the text. Numeric dates are read day first."""
+    text = _tidy(text)
+    found = []
+    for match in DATE.finditer(text):
+        g = {k: v for k, v in match.groupdict().items() if v}
+        month_of = lambda name: MONTHS[name[:3].lower()]
+        ambiguous = False
+        if "y1" in g:
+            year, month, day = int(g["y1"]), int(g["m1"]), int(g["d1"])
+        elif "a" in g:
+            day, month, year = int(g["a"]), int(g["b"]), int(g["y2"])
+            if month > 12 >= day:
+                day, month = month, day  # 08/25/2027 can only be month first
+            else:
+                ambiguous = day <= 12 and day != month
+        elif "d3" in g:
+            year, month, day = int(g["y3"]), month_of(g["m3"]), int(g["d3"])
+        elif "d4" in g:
+            year, month, day = int(g["y4"]), month_of(g["m4"]), int(g["d4"])
+        else:  # month and year only: good until the end of that month
+            year = int(g.get("y5") or g["y6"])
+            month = month_of(g["m5"]) if "m5" in g else int(g["m6"])
+            day = calendar.monthrange(year, month)[1] if 1 <= month <= 12 and year else 0
+        try:
+            value = dt.date(year + 2000 if year < 100 else year, month, day)
+        except ValueError:
+            continue
+        found.append(FoundDate(match.group().strip(), value, ambiguous, match.start(), match.end()))
+    return found
+
+
+EXPIRY = re.compile(r"expir|\bexp\b|\bvalid(ity)?\b|best before|use by|\blapses?\b", re.I)
+# A label right before a date, so that the date is certainly the expiry date.
+LABEL = re.compile(r"(?:\bvalid(?:ity)?(?:\s+(?:date|period))?(?:\s*:)?(?:\s+(?:until|till?|through|thru|to|up to))?"
+                   r"|\b(?:expir(?:y|es?|ed|ing|ation)|exp|lapses?)\b\.?(?:\s+date)?|best before|use by)"
+                   r"(?:\s+(?:on|is|by|the|end of))*[\s:.|(-]*$", re.I)
+PERIOD = re.compile(r"\bvalid(?:ity)?\b[^.;]*?(?:from)?[\s:|(-]*$", re.I)
+RANGE = re.compile(r"\s*(?:to|until|till?|through|thru|and|-)[\s:]*(?:the\s+)?", re.I)
+VERB_AFTER = re.compile(r"[^.;\d]{0,60}\b(?:expires?|lapses?)\b", re.I)
+
+
+def _expiries_in(text):
+    """(date, certain) for the dates in one line that say when something stops being valid."""
+    text = _tidy(text)
+    dates, found = find_dates(text), []
+    for i, date in enumerate(dates):
+        before = text[dates[i - 1].end if i else 0:date.start]
+        if LABEL.search(before) and not (i + 1 < len(dates) and RANGE.fullmatch(text[date.end:dates[i + 1].start])):
+            found.append((date, True))
+        elif i and RANGE.fullmatch(before) and PERIOD.search(text[dates[i - 2].end if i > 1 else 0:dates[i - 1].start]):
+            found.append((date, True))  # "valid from X to Y"
+        elif i + 1 == len(dates) and VERB_AFTER.match(text[date.end:]):
+            found.append((date, True))  # "on X this agreement expires"
+        else:
+            sentence = re.split(r"[.;]\s", before)[-1]
+            start_only = re.search(r"\bvalid\s+from[\s:]*$|\bno expir", before, re.I)
+            next_in_range = i + 1 < len(dates) and RANGE.fullmatch(text[date.end:dates[i + 1].start])
+            if EXPIRY.search(sentence) and not start_only and not next_in_range:
+                found.append((date, False))
+    return found
+
+
+def expiry_dates(doc):
+    """(where, FoundDate, certain) for each date that is labelled as an expiry or validity date."""
+    found = []
+    in_table = table_rows(doc)
+    for i, (where, text) in enumerate(doc.lines):
+        if where in in_table:
+            continue  # table columns are handled below, using their header
+        found += [(where, date, certain) for date, certain in _expiries_in(text)]
+        label = LABEL.search(text)
+        if label and i + 1 < len(doc.lines):  # label at the end of one line, date at the start of the next
+            where, following = doc.lines[i + 1]
+            size = len(label.group()) + 1
+            found += [(where, date, certain) for date, certain in _expiries_in(f"{label.group()} {following}")
+                      if date.start <= size + 12]
+    for sheet, _, header, body in tables(doc):
+        for column, title in enumerate(header):
+            if EXPIRY.search(_show(title)) and not re.search(r"\bfrom\b|\bstart", _show(title), re.I):
+                for number, row in body:
+                    cell = _show(row[column]) if column < len(row) else ""
+                    found += [(_at(sheet, f"cell {get_column_letter(column + 1)}{number}"), d, True)
+                              for d in find_dates(cell)[:1]]
+    # The same date can be found through its own line and the line before it.
+    return list({(where, d.value): (where, d, certain)
+                 for where, d, certain in sorted(found, key=lambda f: f[2])}.values())
+
+
+def check_expiry(doc, today=None):
+    today = today or dt.date.today()
+    issues = []
+    for where, date, certain in expiry_dates(doc):
+        if date.value < today:
+            issues.append(Issue(f"Expired: '{date.raw}' ({date.value:%d %B %Y}) has passed" if certain else
+                                f"'{date.raw}' has passed. Check whether it is an expiry date", where, certain))
+        if date.ambiguous and certain:
+            issues.append(Issue(f"'{date.raw}' could be read two ways. It was read day first, as "
+                                f"{date.value:%d %B %Y}", where, certain=False))
+    return issues
+
+
+def check_image_date(doc):
+    if any(find_dates(text) for _, text in doc.lines):
+        return []
+    return [Issue("No date stamp was found in the image", "whole image")]
+
+
+# ---------- PDF ----------
+
+def _plain(text):
+    return " ".join(re.findall(r"\w+", text.lower()))
+
+
+HEADING_NUMBER = re.compile(r"^\s*(?:(?:section|article|clause|part)\s+\w+\s*[.):–-]*\s+"
+                            r"|\(?\d+(?:\.\d+)*\s*[.):–-]*\s*|\(?(?:[ivxlc]+|[a-z])[.)]+\s*)", re.I)
+
+
+def _pick_template(headings):
+    """The template whose title is in the document, or else the one sharing the most sections."""
+    return max(TEMPLATES, key=lambda t: (_plain(t["title"]) in headings,
+                                         sum(_plain(section) in headings for section in t["sections"])))
+
+
+def has_logo(page, logo_file):
+    """Looks for the company logo in the top third of a page. Works for typed and scanned pages."""
+    top = page.get_pixmap(dpi=100, colorspace="gray", alpha=False,
+                          clip=pymupdf.Rect(0, 0, page.rect.width, page.rect.height / 3))
+    area = np.frombuffer(top.samples, np.uint8).reshape(top.height, top.stride)[:, :top.width]
+    logo = np.array(Image.open(HERE / logo_file).convert("L"))
+    best = 0
+    for width in range(30, 260, 3):  # the logo can be any size
+        height = round(width * logo.shape[0] / logo.shape[1])
+        if height < area.shape[0] and width < area.shape[1]:
+            small = cv2.resize(logo, (width, height), interpolation=cv2.INTER_AREA)
+            best = max(best, cv2.matchTemplate(area, small, cv2.TM_CCOEFF_NORMED).max())
+    return best > 0.75
+
+
+def check_template(doc):
+    issues = []
+    headings = {}
+    for position, (where, text) in enumerate(doc.lines):
+        # The last match wins, so a contents list at the front does not count as the real section.
+        headings[_plain(HEADING_NUMBER.sub("", text))] = (position, where)
+    template = _pick_template(headings)
+    present = []
+    for section in template["sections"]:
+        if _plain(section) in headings:
+            present.append((*headings[_plain(section)], section))
+        else:
+            issues.append(Issue(f"Section '{section}' is missing", "whole document"))
+    actual = [section for _, _, section in sorted(present)]
+    expected = [section for _, _, section in present]
+    if actual != expected:
+        page = next(where for (_, where, s), a in zip(sorted(present), expected) if s != a)
+        issues.append(Issue(f"Sections are in the wrong order: found {', '.join(actual)}; "
+                            f"expected {', '.join(expected)}", page.split(",")[0]))
+
+    pdf = pymupdf.open(stream=doc.data, filetype="pdf")
+    for number, page in enumerate(pdf, 1):
+        where, height = f"page {number}", page.rect.height
+        if page.get_text().strip():
+            top = page.get_text(clip=pymupdf.Rect(0, 0, page.rect.width, height * 0.15))
+            bottom = page.get_text(clip=pymupdf.Rect(0, height * 0.88, page.rect.width, height))
+        else:  # scanned page: use what was read from it, first and last few lines
+            read = [text for place, text in doc.lines if place.startswith(where + ",")]
+            if not read:
+                continue
+            top, bottom = " ".join(read[:4]), " ".join(read[-3:])
+        if _plain(template["header"]) not in _plain(top):
+            issues.append(Issue(f"The header '{template['header']}' is missing", f"{where}, top"))
+        if _plain(template["footer"]) not in _plain(bottom):
+            issues.append(Issue(f"The footer '{template['footer']}' is missing", f"{where}, bottom"))
+    if template["logo"] and not has_logo(pdf[0], template["logo"]):
+        issues.append(Issue("The company logo is missing or is not the right one", "page 1, top"))
+    return issues
+
+
+# ---------- DOCX ----------
+
+_BLANK_NAME = r"(?:name|date|company|client|customer|address|title|amount|number|email|phone|signature|department)"
+PLACEHOLDER = re.compile(r"\b(?:TBD|TBC|TODO|FIXME|XXX+)\b|lorem ipsum|to be (?:determined|confirmed|decided)"
+                         r"|click or tap here to enter|\{\{[^}]+\}\}"
+                         r"|[\[<{]\s*(?:insert|enter|add|your)\b[^\]>}]*[\]>}]"
+                         rf"|[\[<{{]\s*(?:{_BLANK_NAME}\s+)*{_BLANK_NAME}\s*[\]>}}]", re.I)
+
+
+def check_drafts(doc):
+    issues, comment_at = [], {}
+    for where, paragraph in _paragraphs(doc):
+        for match in PLACEHOLDER.finditer(_text(paragraph)):
+            issues.append(Issue(f"Placeholder text '{match.group()}' was left in", where))
+        for mark in _own(paragraph, "commentRangeStart", "commentReference"):
+            comment_at.setdefault(mark.get(W + "id"), where)
+        for tag, action, text_tag in (("ins", "added", "t"), ("del", "deleted", "delText"),
+                                      ("moveFrom", "moved", "t")):
+            for change in _own(paragraph, tag):
+                text = _text(change, text_tag)
+                who = change.get(W + "author") or "unknown"
+                detail = f"{action} '{text[:60]}'" if text else f"{action} a paragraph break"
+                issues.append(Issue(f"Tracked change not accepted: {who} {detail}", where))
+        if _own(paragraph, "rPrChange", "pPrChange"):
+            issues.append(Issue("Tracked formatting change not accepted", where))
+    for area, root in _parts(doc):
+        for row in root.iter(W + "trPr"):
+            for tag, action in (("ins", "added"), ("del", "deleted")):
+                if row.find(W + tag) is not None:
+                    text = " | ".join(filter(None, (_text(p) or _text(p, "delText") for p in row.getparent().iter(W + "p"))))
+                    issues.append(Issue(f"Tracked change not accepted: table row {action} '{text[:60]}'", area))
+
+    archive = _open_zip(doc)
+    names = archive.namelist()
+    if "word/comments.xml" in names:
+        done = set()
+        if "word/commentsExtended.xml" in names:
+            threads = list(_xml(archive, "word/commentsExtended.xml"))
+            done = {c.get(W15 + "paraId") for c in threads if c.get(W15 + "done") in ("1", "true")}
+            done |= {c.get(W15 + "paraId") for c in threads if c.get(W15 + "paraIdParent") in done}  # replies
+        for comment in _xml(archive, "word/comments.xml").iter(W + "comment"):
+            if done & {p.get(W14 + "paraId") for p in comment.iter(W + "p")}:
+                continue
+            issues.append(Issue(f"Unresolved comment from {comment.get(W + 'author') or 'unknown'}: "
+                                f"'{_text(comment)[:80]}'", comment_at.get(comment.get(W + "id"), "comments")))
+    return issues
+
+
+# ---------- XLSX / CSV ----------
+
+_MONEY = r"(?:USD|EUR|GBP|PKR|INR|AED|Rs\.?)"
+TOTAL = re.compile(r"(?:(?P<sub>sub)[- ]?|(?:net|gross|grand|overall|invoice|order|final)\s+)?(?:totals?|sum)"
+                   rf"(?:\s+(?:amount|cost|price|due|payable|{_MONEY}))*(?:\s?\(.*\))?\s*:?"
+                   r"|(?P<unsure>(?:amount|balance)\s+(?:due|payable))\s*:?", re.I)
+EXTRA_CHARGE = re.compile(r"(?:sales )?(?:tax|vat|gst|discount|shipping|delivery)\b.*", re.I)
+SIGN_OFF = re.compile(r"(?:prepared|approved|checked|signed|reviewed|authori[sz]ed|notes?|remarks?|contact)\b.*", re.I)
+NOT_ADDED_UP = re.compile(r"\b(?:unit|rate|average|avg|year|percent)\b|%", re.I)
+
+
+DETAIL = re.compile(r"(?:title|date|issue[dr]?|author|valid|expir|ref|company|prepared|created|document|subject)", re.I)
+
+
+def _number(cell):
+    if isinstance(cell, bool) or _blank(cell):
+        return None
+    text = re.sub(rf"[\s$€£₹]|^{_MONEY}|{_MONEY}$", "", _show(cell), flags=re.I)
+    if re.fullmatch(r"\(.+\)", text):
+        text = "-" + text[1:-1]
+    if re.fullmatch(r"-?(?:\d+|\d{1,3}(?:\.\d{3})+),\d{1,2}", text):  # 1.234,50
+        text = text.replace(".", "").replace(",", ".")
+    text = text.replace(",", "")
+    if not re.fullmatch(r"[-+]?\d*\.?\d+", text):
+        return None
+    return Decimal(text)
+
+
+def tables(doc):
+    """(sheet, header row number, header, [(row number, row)]) for every table. Blank rows separate tables."""
+    result = []
+    for sheet, rows in doc.sheets.items():
+        filled = [sum(not _blank(c) for c in row) for row in rows]
+        first = lambda i: _show(next(c for c in rows[i] if not _blank(c)))
+        blocks, start = [], None
+        for i, count in enumerate(filled + [0]):
+            if count and start is None:
+                start = i
+            elif not count and start is not None:
+                blocks.append((start, i))
+                start = None
+        body = None
+        for start, end in blocks:
+            widest = max(filled[start:end])
+            while filled[start] < widest and filled[start] <= 2 and DETAIL.match(first(start)):
+                start += 1  # "Title", "Date" and similar rows directly above a table
+            if all(filled[i] <= 2 and DETAIL.match(first(i)) for i in range(start, end)):
+                continue  # only title rows, no table
+            block = range(start, end)
+            has_values = any(_number(c) is not None or find_dates(_show(c)) for i in block[1:] for c in rows[i])
+            starts_table = (widest > 1 and len(block) > 1 and not SIGN_OFF.match(first(start))
+                            and all(_number(c) is None and not find_dates(_show(c)) for c in rows[start])
+                            and not _total_label(rows[start])
+                            and (has_values or body is None or filled[start] != sum(not _blank(c) for c in result[-1][2])))
+            if starts_table:
+                header_at = next(i for i in block if filled[i] == widest)
+                body = [(i + 1, rows[i]) for i in range(header_at + 1, end)]
+                result.append((sheet, header_at + 1, rows[header_at], body))
+            elif body is not None:  # the table goes on after a blank row; lone cells and sign-offs are notes
+                body += [(i + 1, rows[i]) for i in block if filled[i] > 1 and not SIGN_OFF.fullmatch(first(i))]
+    return result
+
+
+def table_rows(doc):
+    """The places, such as 'row 7', that are inside a table."""
+    return {_at(sheet, f"row {n}") for sheet, head, _, body in tables(doc)
+            for n in [head, *(number for number, _ in body)]}
+
+
+CODE = re.compile(r"\b([A-Z]{2,})[-/]?\d[\dA-Z/-]*\b")
+
+
+def similar_codes(doc):
+    """Pairs of different reference numbers with the same prefix, such as HR-207 and HR-270, outside tables."""
+    in_table, codes = table_rows(doc), {}
+    for where, text in doc.lines:
+        if where not in in_table:
+            for match in CODE.finditer(text):
+                codes.setdefault(match.group(1), {})[match.group()] = where
+    return [(first, other) for first, *others in map(list, codes.values()) for other in others[:3]]
+
+
+def _total_label(row):
+    return next((m for c in row if (m := TOTAL.fullmatch(_show(c)))), None)
+
+
+def check_empty_cells(doc):
+    issues = []
+    for sheet, _, header, body in tables(doc):
+        for number, row in body:
+            if _total_label(row) or any(EXTRA_CHARGE.fullmatch(_show(cell)) for cell in row[:1]):
+                continue
+            for column, title in enumerate(header):
+                if _blank(title) or "(optional)" in _show(title).lower():
+                    continue
+                if column >= len(row) or _blank(row[column]):
+                    issues.append(Issue(f"Required cell '{_show(title)}' is empty",
+                                        _at(sheet, f"cell {get_column_letter(column + 1)}{number}")))
+    return issues
+
+
+def check_duplicates(doc):
+    issues = []
+    for sheet, _, _, body in tables(doc):
+        seen = {}
+        for number, row in body:
+            if _total_label(row):
+                continue
+            key = tuple("" if cell is None else str(cell).strip().lower() for cell in row)
+            if key in seen:
+                issues.append(Issue(f"Row {number} is a duplicate of row {seen[key]}", _at(sheet, f"row {number}")))
+            else:
+                seen[key] = number
+    return issues
+
+
+def check_totals(doc):
+    issues = []
+    for sheet, _, header, body in tables(doc):
+        everything, since_total = [], []
+        for number, row in body:
+            label = _total_label(row)
+            if not label:
+                everything.append(row)
+                since_total.append(row)
+                continue
+            if not any(_number(cell) is not None or "formula" in _show(cell) for cell in row):
+                issues.append(Issue("The total is empty", _at(sheet, f"row {number}")))
+            for column, cell in enumerate(row):
+                stated = _number(cell)
+                title = _show(header[column]) if column < len(header) else ""
+                if stated is None or NOT_ADDED_UP.search(title):
+                    continue
+                add = lambda rows: sum((_number(r[column]) or 0 for r in rows if column < len(r)), Decimal(0))
+                options = [add(since_total)] if label["sub"] else [add(everything), add(since_total)]
+                if all(abs(stated - option) > Decimal("0.005") for option in options):
+                    issues.append(Issue(f"The total is {stated} but the values above add up to {options[0]}",
+                                        _at(sheet, f"cell {get_column_letter(column + 1)}{number}"),
+                                        certain=not label["unsure"]))
+            since_total = []
+    return issues
+
+
+CHECKS = {
+    "PDF": {"check_template": check_template},
+    "PNG": {"check_image_date": check_image_date},
+    "JPG": {"check_image_date": check_image_date},
+    "DOCX": {"check_drafts": check_drafts},
+    "XLSX": {"check_empty_cells": check_empty_cells, "check_duplicates": check_duplicates, "check_totals": check_totals},
+}
+CHECKS["CSV"] = CHECKS["XLSX"]
+for _checks in CHECKS.values():
+    _checks["check_expiry"] = check_expiry
+
+
+# ---------- locating what the model reports ----------
+
+def locate(doc, value):
+    """Where a value appears in the document, or None. Stops the model from inventing details."""
+    wanted = _plain(str(value or ""))
+    if not wanted:
+        return None
+    for where, text in doc.lines:
+        if f" {wanted} " in f" {_plain(text)} ":
+            return where
+    if f" {wanted} " in f" {_plain(' '.join(text for _, text in doc.lines))} ":
+        return "across several lines"
+    for key in ("title", "author"):
+        stored = _plain(doc.properties.get(key) or "")
+        if stored and stored == wanted and stored not in TOOL_AUTHORS:
+            return "file properties"
+    return None

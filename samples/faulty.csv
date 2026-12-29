@@ -1,0 +1,12 @@
+Title,Cleaning Supplies Order
+Issued by,Brightleaf Services Ltd
+Date,2026-12-01
+Valid until,2024-03-31
+
+Item ID,Item,Quantity,Cost
+INV-01,Mop heads,10,45.5
+INV-02,Window cleaner,6,27.0
+INV-03,,20,60.0
+INV-04,Bin bags,15,22.5
+INV-01,Mop heads,10,45.5
+Total,,,250.0
