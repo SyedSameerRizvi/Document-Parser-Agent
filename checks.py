@@ -36,6 +36,7 @@ class Issue:
     where: str
     certain: bool = True  # False = shown as "needs review", does not fail the document
     marks: list = None  # [(where, text to highlight or None)] for the preview
+    why: str = ""  # the reason this is a problem, for the reader
 
     def __post_init__(self):
         self.marks = self.marks or [(self.where, None)]
@@ -86,30 +87,35 @@ def load(name, data):
     extension = Path(name).suffix.lower().lstrip(".")
     claimed = EXTENSIONS.get(extension)
 
-    def stop(problem):
-        doc.issues.append(Issue(problem, "whole file"))
+    def stop(problem, why):
+        doc.issues.append(Issue(problem, "whole file", why=why))
         doc.readable = False
         return doc
 
     if not claimed:
         doc.kind = extension.upper() or "Unknown"
-        return stop("Unsupported file type. Use PDF, PNG, JPG, DOCX, XLSX or CSV")
+        return stop("Unsupported file type. Use PDF, PNG, JPG, DOCX, XLSX or CSV",
+                    "There are no checks for this type of file, so it can't be passed.")
     if not data.strip():
         doc.kind = claimed
-        return stop("The file is blank")
+        return stop("The file is blank", "The file holds no data at all, so there is nothing to check.")
     doc.kind = detect_kind(data, extension)
     if doc.kind == "Unknown":
         doc.kind = claimed
-        return stop(f"The file is damaged or is not really a {claimed} file")
+        return stop(f"The file is damaged or is not really a {claimed} file",
+                    f"The contents don't look like a {claimed} file, or like any other type that can be checked.")
     if doc.kind != claimed:
-        doc.issues.append(Issue(f"The extension is .{extension} but the file is really a {doc.kind}", "file name"))
+        doc.issues.append(Issue(f"The extension is .{extension} but the file is really a {doc.kind}", "file name",
+                                why="The name says one type and the contents are another, so other programs may refuse to "
+                                    "open it. It may have been renamed by mistake."))
     try:
         {"PDF": _load_pdf, "PNG": _load_image, "JPG": _load_image,
          "DOCX": _load_docx, "XLSX": _load_xlsx, "CSV": _load_csv}[doc.kind](doc)
     except Exception as error:  # parsers raise many different errors on damaged files
-        return stop(f"The file could not be opened ({type(error).__name__})")
+        return stop(f"The file could not be opened ({type(error).__name__})",
+                    "The file is damaged or protected by a password, so nobody can check what is in it.")
     if not doc.lines and not doc.images:
-        return stop("The document is blank")
+        return stop("The document is blank", "The file opens, but there is no text or picture in it.")
     return doc
 
 
@@ -208,7 +214,8 @@ def _add_pictures(doc, archive):
         try:
             image = Image.open(io.BytesIO(archive.read(name))).convert("RGB")
         except Exception:  # drawing formats such as EMF
-            doc.issues.append(Issue("This picture could not be read. Check it by eye", f"picture {number}", certain=False))
+            doc.issues.append(Issue("This picture could not be read. Check it by eye", f"picture {number}", certain=False,
+                                    why="It is stored in a drawing format that this tool can't read."))
             continue
         if min(image.size) >= 60:  # smaller ones are icons
             buffer = io.BytesIO()
@@ -285,15 +292,17 @@ def _sheet_lines(doc):
 
 MONTHS = {name.lower(): i for i, name in enumerate(calendar.month_abbr) if name}
 _MONTH = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+_YEAR = r"\d{2}(?=\d{2}:\d{2}:\d{2})|\d{4}|\d{2}"  # receipts can print the time right after: 22Mar 1812:44:00
 DATE = re.compile(
     r"(?<!\d)(?:"
     r"(?P<y1>\d{4})[-/.](?P<m1>\d{1,2})[-/.](?P<d1>\d{1,2})"
-    r"|(?P<a>\d{1,2})\s?[-/.]\s?(?P<b>\d{1,2})\s?[-/.]\s?(?P<y2>\d{4}|\d{2})"
-    rf"|(?P<d3>\d{{1,2}})(?:st|nd|rd|th)?(?:\s+of)?[\s-]*(?P<m3>{_MONTH})[\s,'’-]*(?P<y3>\d{{4}}|\d{{2}})"
-    rf"|(?P<m4>\b{_MONTH})\s*(?P<d4>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y4>\d{{4}})"
+    rf"|(?P<a>\d{{1,2}})\s?[-/.]\s?(?P<b>\d{{1,2}})\s?[-/.]\s?(?P<y2>{_YEAR})"
+    rf"|(?P<d3>\d{{1,2}})(?:st|nd|rd|th)?(?:\s+(?:day\s+)?of)?[\s-]*(?P<m3>{_MONTH})[\s,'’-]*(?P<y3>{_YEAR})"
+    rf"|(?P<m4>\b{_MONTH})\s*(?P<d4>\d{{1,2}})(?:st|nd|rd|th)?(?:\s*,\s*|\s+)(?P<y4>\d{{4}})"
     rf"|(?P<m5>\b{_MONTH})\s*(?P<y5>\d{{4}})"
     r"|(?P<m6>\d{1,2})/(?P<y6>\d{4})"
-    r")(?!\d)", re.I)
+    r"|(?<![\w-])(?P<y7>20\d{2})(?P<gap>\s?)(?P<m7>0[1-9]|1[0-2])(?P=gap)(?P<d7>0[1-9]|[12]\d|3[01])"  # stamps: 20210419
+    r")(?:(?!\d)|(?=\d{2}:\d{2}))", re.I)
 
 
 @dataclass
@@ -321,6 +330,8 @@ def find_dates(text):
         ambiguous = False
         if "y1" in g:
             year, month, day = int(g["y1"]), int(g["m1"]), int(g["d1"])
+        elif "y7" in g:
+            year, month, day = int(g["y7"]), int(g["m7"]), int(g["d7"])
         elif "a" in g:
             day, month, year = int(g["a"]), int(g["b"]), int(g["y2"])
             if month > 12 >= day:
@@ -374,6 +385,15 @@ def _expiries_in(text):
     return found
 
 
+def end_of_term(start, length, unit):
+    """The date some days, months or years after the start."""
+    if unit == "days":
+        return start + dt.timedelta(days=length)
+    months = start.month - 1 + length * (12 if unit == "years" else 1)
+    year, month = start.year + months // 12, months % 12 + 1
+    return dt.date(year, month, min(start.day, calendar.monthrange(year, month)[1]))
+
+
 def expiry_dates(doc):
     """(where, FoundDate, certain) for each date that is labelled as an expiry or validity date."""
     found = []
@@ -406,19 +426,25 @@ def check_expiry(doc, today=None):
     for where, date, certain in expiry_dates(doc):
         line = next((text for place, text in doc.lines if place == where and date.raw in _tidy(text)), None)
         marks = [(where, date.raw if line and date.raw in line else line)]
-        if date.value < today:
+        late = (today - date.value).days
+        if late > 0:
             issues.append(Issue(f"Expired: '{date.raw}' ({date.value:%d %B %Y}) has passed" if certain else
-                                f"'{date.raw}' has passed. Check whether it is an expiry date", where, certain, marks))
+                                f"'{date.raw}' has passed. Check whether it is an expiry date", where, certain, marks,
+                                why=f"This date was {late:,} day{'s' * (late > 1)} ago (today is {today:%d %B %Y}), " + (
+                                    "so it is no longer valid." if certain else
+                                    "but the wording does not make clear that the document expires on it.")))
         if date.ambiguous and certain:
             issues.append(Issue(f"'{date.raw}' could be read two ways. It was read day first, as "
-                                f"{date.value:%d %B %Y}", where, False, marks))
+                                f"{date.value:%d %B %Y}", where, False, marks,
+                                why="The day and the month are both 12 or less, so in some countries this is another date."))
     return issues
 
 
 def check_image_date(doc):
     if any(find_dates(text) for _, text in doc.lines):
         return []
-    return [Issue("No date stamp was found in the image", "whole image")]
+    return [Issue("No date stamp was found in the image", "whole image",
+                  why="Every image needs a date that shows when it was made or until when it is valid. None could be read.")]
 
 
 # ---------- PDF ----------
@@ -452,6 +478,14 @@ def has_logo(page, logo_file):
     return best > 0.75
 
 
+def _pages(numbers):
+    """'page 3', 'pages 1 to 32' or 'pages 1, 4, 6'."""
+    if len(numbers) == 1:
+        return f"page {numbers[0]}"
+    in_a_row = len(numbers) > 2 and numbers[-1] - numbers[0] == len(numbers) - 1
+    return f"pages {numbers[0]} to {numbers[-1]}" if in_a_row else f"pages {', '.join(map(str, numbers))}"
+
+
 def check_template(doc):
     issues = []
     headings = {}
@@ -459,21 +493,30 @@ def check_template(doc):
         # The last match wins, so a contents list at the front does not count as the real section.
         headings[_plain(HEADING_NUMBER.sub("", text))] = (position, where, text)
     template = _pick_template(headings)
-    present = []
+    present, missing = [], []
     for section in template["sections"]:
         if _plain(section) in headings:
             present.append((*headings[_plain(section)], section))
         else:
-            issues.append(Issue(f"Section '{section}' is missing", "whole document"))
+            missing.append(section)
+    if not present:
+        issues.append(Issue(f"None of the template's sections were found: {', '.join(missing)}", "whole document",
+                            why=f"The document does not follow the company's {template['title']} template at all."))
+    else:
+        issues += [Issue(f"Section '{section}' is missing", "whole document",
+                         why=f"The {template['title']} template needs this section, and no heading with this name was found.")
+                   for section in missing]
     actual = [section for *_, section in sorted(present)]
     expected = [section for *_, section in present]
     if actual != expected:
         moved = [(where, text) for (_, where, text, section), right in zip(sorted(present), expected) if section != right]
         page = moved[0][0]
         issues.append(Issue(f"Sections are in the wrong order: found {', '.join(actual)}; "
-                            f"expected {', '.join(expected)}", page.split(",")[0], marks=moved))
+                            f"expected {', '.join(expected)}", page.split(",")[0], marks=moved,
+                            why=f"The {template['title']} template sets the order, and the marked sections are not in their place."))
 
     pdf = pymupdf.open(stream=doc.data, filetype="pdf")
+    without = {"header": [], "footer": []}
     for number, page in enumerate(pdf, 1):
         where, height = f"page {number}", page.rect.height
         if page.get_text().strip():
@@ -485,11 +528,18 @@ def check_template(doc):
                 continue
             top, bottom = " ".join(read[:4]), " ".join(read[-3:])
         if _plain(template["header"]) not in _plain(top):
-            issues.append(Issue(f"The header '{template['header']}' is missing", f"{where}, top"))
+            without["header"].append(number)
         if _plain(template["footer"]) not in _plain(bottom):
-            issues.append(Issue(f"The footer '{template['footer']}' is missing", f"{where}, bottom"))
+            without["footer"].append(number)
+    for part, side in (("header", "top"), ("footer", "bottom")):
+        if numbers := without[part]:
+            issues.append(Issue(f"The {part} '{template[part]}' is missing", f"{_pages(numbers)}, {side}",
+                                marks=[(f"page {n}, {side}", None) for n in numbers],
+                                why=f"The template needs this text at the {side} of every page. "
+                                    f"It is missing from {len(numbers)} of {len(pdf)}."))
     if template["logo"] and not has_logo(pdf[0], template["logo"]):
-        issues.append(Issue("The company logo is missing or is not the right one", "page 1, top"))
+        issues.append(Issue("The company logo is missing or is not the right one", "page 1, top",
+                            why="Nothing in the top third of the first page looks like the logo in the template."))
     return issues
 
 
@@ -504,10 +554,12 @@ PLACEHOLDER = re.compile(r"\b(?:TBD|TBC|TODO|FIXME|XXX+)\b|lorem ipsum|to be (?:
 
 def check_drafts(doc):
     issues, comment_at = [], {}
+    not_final = "Somebody still has to accept or reject this change, so the text is not final."
     for where, paragraph in _paragraphs(doc):
         for match in PLACEHOLDER.finditer(_text(paragraph)):
             issues.append(Issue(f"Placeholder text '{match.group()}' was left in", where,
-                                marks=[(where, match.group())]))
+                                marks=[(where, match.group())],
+                                why="This is filler text that should have been replaced before the document was finished."))
         for mark in _own(paragraph, "commentRangeStart", "commentReference"):
             comment_at.setdefault(mark.get(W + "id"), where)
         for tag, action, text_tag in (("ins", "added", "t"), ("del", "deleted", "delText"),
@@ -516,15 +568,16 @@ def check_drafts(doc):
                 text = _text(change, text_tag)
                 who = change.get(W + "author") or "unknown"
                 detail = f"{action} '{text[:60]}'" if text else f"{action} a paragraph break"
-                issues.append(Issue(f"Tracked change not accepted: {who} {detail}", where, marks=[(where, text or None)]))
+                issues.append(Issue(f"Tracked change not accepted: {who} {detail}", where, marks=[(where, text or None)],
+                                    why=not_final))
         if _own(paragraph, "rPrChange", "pPrChange"):
-            issues.append(Issue("Tracked formatting change not accepted", where))
+            issues.append(Issue("Tracked formatting change not accepted", where, why=not_final))
     for area, root in _parts(doc):
         for row in root.iter(W + "trPr"):
             for tag, action in (("ins", "added"), ("del", "deleted")):
                 if row.find(W + tag) is not None:
                     text = " | ".join(filter(None, (_text(p) or _text(p, "delText") for p in row.getparent().iter(W + "p"))))
-                    issues.append(Issue(f"Tracked change not accepted: table row {action} '{text[:60]}'", area))
+                    issues.append(Issue(f"Tracked change not accepted: table row {action} '{text[:60]}'", area, why=not_final))
 
     archive = _open_zip(doc)
     names = archive.namelist()
@@ -538,7 +591,8 @@ def check_drafts(doc):
             if done & {p.get(W14 + "paraId") for p in comment.iter(W + "p")}:
                 continue
             issues.append(Issue(f"Unresolved comment from {comment.get(W + 'author') or 'unknown'}: "
-                                f"'{_text(comment)[:80]}'", comment_at.get(comment.get(W + "id"), "comments")))
+                                f"'{_text(comment)[:80]}'", comment_at.get(comment.get(W + "id"), "comments"),
+                                why="The comment was never marked as resolved, so a question about the text may still be open."))
     return issues
 
 
@@ -611,7 +665,7 @@ def table_rows(doc):
             for n in [head, *(number for number, _ in body)]}
 
 
-CODE = re.compile(r"\b([A-Z]{2,})[-/]?\d[\dA-Z/-]*\b")
+CODE = re.compile(r"\b(?!(?:RM|USD|EUR|GBP|PKR|INR|AED)\d)([A-Z]{2,})[-/]?\d[\dA-Z/-]*\b")
 
 
 def similar_codes(doc):
@@ -631,6 +685,7 @@ def _total_label(row):
 def check_empty_cells(doc):
     issues = []
     for sheet, _, header, body in tables(doc):
+        empty = {}
         for number, row in body:
             if _total_label(row) or any(EXTRA_CHARGE.fullmatch(_show(cell)) for cell in row[:1]):
                 continue
@@ -638,8 +693,18 @@ def check_empty_cells(doc):
                 if _blank(title) or "(optional)" in _show(title).lower():
                     continue
                 if column >= len(row) or _blank(row[column]):
-                    issues.append(Issue(f"Required cell '{_show(title)}' is empty",
-                                        _at(sheet, f"cell {get_column_letter(column + 1)}{number}")))
+                    empty.setdefault(column, []).append(number)
+        for column, numbers in empty.items():
+            title, letter = _show(header[column]), get_column_letter(column + 1)
+            rule = "Every column with a heading must be filled in unless the heading says (optional)."
+            if len(numbers) > 5:  # one line for the whole column, or a big sheet gives thousands of issues
+                issues.append(Issue(f"Required column '{title}' has {len(numbers):,} empty cells",
+                                    _at(sheet, f"cells {letter}{numbers[0]} to {letter}{numbers[-1]}"),
+                                    marks=[(_at(sheet, f"cell {letter}{number}"), None) for number in numbers],
+                                    why=f"{len(numbers):,} of {len(body):,} rows have no value under '{title}'. {rule}"))
+                continue
+            issues += [Issue(f"Required cell '{title}' is empty", _at(sheet, f"cell {letter}{number}"),
+                             why=f"Row {number} has no value under '{title}'. {rule}") for number in numbers]
     return issues
 
 
@@ -652,7 +717,8 @@ def check_duplicates(doc):
                 continue
             key = tuple("" if cell is None else str(cell).strip().lower() for cell in row)
             if key in seen:
-                issues.append(Issue(f"Row {number} is a duplicate of row {seen[key]}", _at(sheet, f"row {number}")))
+                issues.append(Issue(f"Row {number} is a duplicate of row {seen[key]}", _at(sheet, f"row {number}"),
+                                    why="Every cell is the same in both rows, so the entry may be counted twice."))
             else:
                 seen[key] = number
     return issues
@@ -669,7 +735,8 @@ def check_totals(doc):
                 since_total.append(row)
                 continue
             if not any(_number(cell) is not None or "formula" in _show(cell) for cell in row):
-                issues.append(Issue("The total is empty", _at(sheet, f"row {number}")))
+                issues.append(Issue("The total is empty", _at(sheet, f"row {number}"),
+                                    why="The row is labelled as a total but has no amount in it."))
             for column, cell in enumerate(row):
                 stated = _number(cell)
                 title = _show(header[column]) if column < len(header) else ""
@@ -680,7 +747,9 @@ def check_totals(doc):
                 if all(abs(stated - option) > Decimal("0.005") for option in options):
                     issues.append(Issue(f"The total is {stated} but the values above add up to {options[0]}",
                                         _at(sheet, f"cell {get_column_letter(column + 1)}{number}"),
-                                        certain=not label["unsure"]))
+                                        certain=not label["unsure"],
+                                        why=f"The total is {abs(stated - options[0])} too "
+                                            f"{'high' if stated > options[0] else 'low'}. A value or the total is wrong."))
             since_total = []
     return issues
 

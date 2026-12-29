@@ -452,3 +452,69 @@ def test_nvidia_takes_over_without_waiting_when_openai_has_no_credit(monkeypatch
     report = run("good.pdf", {"openai": FakeOpenAI(error), "nvidia": FakeClient()})
     assert report["result"] == "Pass" and any("nemotron-3-ultra" in step for step in report["steps"]), report
     assert run("good.pdf", {"openai": FakeOpenAI(error)})["result"] == "Incomplete"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("made this 25th day of May, 1999", (1999, 5, 25)), ("effective July 11 , 2006", (2006, 7, 11)),
+    ("22Mar 1812:44:00PM", (2018, 3, 22)), ("02/01/1611:41:47AM", (2016, 1, 2)), ("02/01/201611:41:47", (2016, 1, 2)),
+    ("20210419 A", (2021, 4, 19)), ("2021 08 24", (2021, 8, 24)), ("03 Jun 2016 12:26pm", (2016, 6, 3))])
+def test_dates_as_real_documents_write_them(text, expected):
+    assert [d.value for d in checks.find_dates(text)] == [dt.date(*expected)]
+
+
+@pytest.mark.parametrize("text", ["INV-20260101", "ORD20260101", "2010 2011 2012", "20211350", "call 0120210419"])
+def test_numbers_that_are_not_dates(text):
+    assert not checks.find_dates(text)
+
+
+@pytest.mark.parametrize("name", sorted(p.name for p in (ROOT / "samples").glob("*") if "good" not in p.name))
+def test_every_issue_says_why(name):
+    client = (ImageClient if name.endswith(("png", "jpg")) else FakeClient)(
+        title=None, document_date=None, conflicts=[{"what": "name", "first_value": "Brightleaf", "second_value": "Date"}])
+    report = run(name, client)
+    assert report["issues"] and all(i.why for i in report["issues"] + report["needs_review"])
+
+
+def test_reason_for_a_conflict_comes_from_the_ai():
+    conflict = {"what": "name", "first_value": "Tom Reyes", "second_value": "Maria Okafor"}
+    report = run("good.pdf", FakeClient("Reason: Two people are named as owner.\nYES", conflicts=[conflict]))
+    assert report["issues"][0].why == "Two people are named as owner."
+
+
+def test_same_problem_on_many_pages_is_one_issue():
+    pdf = pymupdf.open()
+    for _ in range(12):
+        pdf.new_page().insert_text((50, 300), "Some other contract")
+    problems = [(i.problem, i.where) for i in checks.check_template(checks.load("x.pdf", pdf.tobytes()))]
+    assert len(problems) == 4 and problems[1][1] == "pages 1 to 12, top", problems
+
+
+@pytest.mark.parametrize("first, second, misread", [
+    ("VE0S", "VE05", True), ("1160", "11.60", True), ("BLS-2026-041", "BLS-2026-014", False), ("Tom", "Maria", False)])
+def test_one_misread_character_in_a_picture_is_not_a_conflict(first, second, misread):
+    doc = checks.Document("x.png", boxes=[("image", first, "image", None), ("image", second, "image", None)])
+    assert agent._could_be_misread(doc, first, second) == misread
+    assert not agent._could_be_misread(checks.Document("x.docx"), first, second)
+
+
+def test_many_empty_cells_in_a_column_are_one_issue():
+    text = "Item,Cost\n" + "".join(f"item {n},\n" for n in range(40)) + "last,5\n"
+    issues = checks.check_empty_cells(checks.load("x.csv", text.encode()))
+    assert [(i.problem, i.where, len(i.marks)) for i in issues] == [
+        ("Required column 'Cost' has 40 empty cells", "cells B2 to B41", 40)]
+
+
+@pytest.mark.parametrize("term, ended", [
+    ({"start_date": "1 December 2020", "length": 3, "unit": "years"}, "01 December 2023"),
+    ({"start_date": "31 January 2020", "length": 1, "unit": "months"}, "29 February 2020"),
+    ({"start_date": "1 December 2020", "length": 90, "unit": "years"}, None),
+    ({"start_date": "5 May 2011", "length": 1, "unit": "years"}, None),  # this date is not in the document
+    ({"start_date": "soon", "length": 1, "unit": "years"}, None),
+    ({"start_date": "1 December 2020", "length": 10 ** 9, "unit": "days"}, None), ("three years", None), (None, None)])
+def test_term_that_is_over(term, ended):
+    if isinstance(term, dict):
+        term["words"] = "runs for a while"
+    doc = checks.Document("x.pdf", "PDF", lines=[("page 1", "Made on 1 December 2020 or 31 January 2020. It runs for a while.")])
+    issues = agent._ended_term(doc, term)
+    assert [i.problem for i in issues] == ([f"The term may have expired on {ended}"] if ended else [])
+    assert not any(i.certain for i in issues)

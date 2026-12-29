@@ -34,7 +34,26 @@ streamlit run app.py
 ```
 
 Upload files from `samples/` to try it. **Show document** opens a file next to its results, with each issue marked in red
-and numbered to match the list. Items to review are orange. **Clear** removes the files and results.
+and numbered to match the list. Items to review are orange. **Clear** removes the files and results. Each issue also
+says why it is a problem.
+
+The `good` files pass. The others fail, each for its own reasons:
+
+| Sample | What is wrong with it |
+|---|---|
+| `faulty.pdf` | Missing section, wrong order, no logo, expired, conflicting reference numbers |
+| `faulty_scan.pdf` | The same problems in a scan, where the text has to be read from a picture |
+| `faulty_school_agreement.pdf` | No header or footer on page 2, misspelled client name, one-year term is over (to review) |
+| `faulty_wrong_template.pdf` | Does not follow the company template, no date, expired offer |
+| `faulty.docx` | Placeholders, tracked change, comment, expired, conflicting policy numbers |
+| `faulty_proposal.docx` | Unfinished draft with placeholders, a deleted sentence and a comment, no date or author |
+| `faulty_minutes.docx` | Two dates for one meeting, chair's name spelled two ways, open comment |
+| `faulty.xlsx`, `faulty.csv` | Empty cell, duplicate row, wrong total, expired |
+| `faulty_certificates.xlsx` | Two sheets: expired certificates, empty cell, duplicate row, wrong total |
+| `faulty_expenses.csv` | Wrong subtotal and total, missing amount, no issuer |
+| `faulty.png`, `faulty_no_date.jpg`, `faulty_delivery.jpg`, `faulty_poster.png` | No date stamp |
+| `faulty.jpg`, `faulty_badge.png`, `faulty_label.jpg`, `faulty_extinguisher.jpg`, `faulty_parking_permit.png`, `faulty_first_aid.jpg` | The date has passed |
+| `blank.docx`, `faulty_damaged.xlsx`, `wrong_extension.pdf` | Blank, damaged, and a PNG named as a PDF |
 
 ## What it checks
 
