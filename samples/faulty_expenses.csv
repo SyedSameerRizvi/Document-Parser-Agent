@@ -1,0 +1,11 @@
+Title,November Travel Expenses
+Date,2026-11-30
+
+Expense ID,Description,Amount
+EX-01,Fuel,82.40
+EX-02,Parking,15.00
+Subtotal,,107.40
+EX-03,Train ticket,46.00
+EX-04,Hotel,
+Subtotal,,46.00
+Grand total,,163.40

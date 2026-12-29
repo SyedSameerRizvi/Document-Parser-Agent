@@ -35,7 +35,8 @@ def show_result(number, report):
         for heading, key in (("Issues found", "issues"), ("Needs review", "needs_review")):
             if report[key]:
                 st.write(f"**{heading}**")
-                st.table([{"No.": str(n), "What is wrong": plain(i.problem), "Where": plain(i.where)}
+                st.table([{"No.": str(n), "What is wrong": plain(i.problem), "Why": plain(i.why),
+                           "Where": plain(i.where)}
                           for n, i in enumerate(report[key], first)], hide_index=True)
                 first += len(report[key])
         if report["result"] == "Pass":
