@@ -1,4 +1,4 @@
-"""Runs the real agent on every sample. Needs NVIDIA_API_KEY: python -m pytest tests/test_live.py"""
+"""Runs the real agent on every sample. Needs an API key in .env: python -m pytest tests/test_live.py"""
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +10,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 import agent
 
-pytestmark = pytest.mark.skipif(not os.getenv("NVIDIA_API_KEY"), reason="NVIDIA_API_KEY is not set")
+pytestmark = pytest.mark.skipif(not (os.getenv("OPENAI_API_KEY") or os.getenv("NVIDIA_API_KEY")), reason="no API key is set")
 
 EXPECTED = {
     "good.pdf": [], "good.docx": [], "good.xlsx": [], "good.csv": [], "good.png": [], "good.jpg": [],

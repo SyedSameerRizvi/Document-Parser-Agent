@@ -15,7 +15,7 @@ def plain(text):
 
 st.set_page_config(page_title="Document Parser Agent", page_icon="📄")
 st.title("Document Parser Agent")
-st.write("Upload documents to check them for problems. Files are sent to NVIDIA's API, so use made-up samples only.")
+st.write("Upload documents to check them for problems. Their text is sent to OpenAI or NVIDIA, so use made-up samples only.")
 
 files = st.file_uploader("Documents (PDF, PNG, JPG, DOCX, XLSX, CSV)", accept_multiple_files=True,
                          on_change=lambda: st.session_state.pop("reports", None))

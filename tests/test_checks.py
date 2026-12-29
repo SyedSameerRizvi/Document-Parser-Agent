@@ -99,7 +99,7 @@ def test_samples(name, expected):
     ("a.txt", b"hello", "Unsupported"), ("a.pdf", b"", "blank"), ("a.pdf", b"%PDF-1.7 broken", "could not be opened"),
     ("a.docx", b"PK broken", "damaged"), ("a.csv", b"\n\n", "blank")])
 def test_bad_files(name, data, message):
-    report = agent.check_document(name, data, client=None)
+    report = agent.check_document(name, data, clients=None)
     assert report["result"] == "Fail" and message in report["issues"][0].problem
 
 
@@ -113,6 +113,9 @@ class FakeClient:
                          "leftover_placeholders": [], **findings}
         self.chat = Obj(completions=Obj(create=self.create))
         self.with_options = lambda **_: self
+
+    def get(self, service):
+        return self if service == "nvidia" else None
 
     def create(self, tools=None, **_):
         call = Obj(id="1", function=Obj(name="submit_findings", arguments=json.dumps(self.findings)),
@@ -135,7 +138,7 @@ def test_invented_values_do_not_fail_a_document():
     assert report["result"] == "Pass" and "Made Up" in report["needs_review"][0].problem
 
 
-@pytest.mark.parametrize("answer, result", [("YES", "Fail"), ("NO", "Pass"), ("", "Pass")])
+@pytest.mark.parametrize("answer, result", [("YES", "Fail"), ("NO", "Pass"), ("Hard to say", "Pass")])
 def test_conflict_is_confirmed(answer, result):
     conflict = {"what": "name", "first_value": "Tom Reyes", "second_value": "Maria Okafor"}
     assert run("good.pdf", FakeClient(answer, conflicts=[conflict]))["result"] == result
@@ -147,6 +150,7 @@ def test_missing_title_fails():
 
 def test_no_key_is_never_a_pass(monkeypatch):
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     assert run("good.pdf", None)["result"] == "Incomplete"
     report = run("good.png", None)
     assert report["result"] == "Incomplete" and not report["issues"]
@@ -397,12 +401,12 @@ def test_backup_model_takes_over():
 
     def create(model, **request):
         used.append(model)
-        if model == agent.TEXT_MODELS[0]:
+        if model == agent.TEXT_MODELS[1][1]:
             raise agent.OpenAIError("down")
         return answer(**request)
 
     client.chat.completions.create = create
-    assert run("good.pdf", client)["result"] == "Pass" and used == list(agent.TEXT_MODELS)
+    assert run("good.pdf", client)["result"] == "Pass" and used == [model for _, model in agent.TEXT_MODELS[1:]]
 
 
 @pytest.mark.parametrize("stamp, turn", [("12 11 2024", 0), ("14/08/2027", 90), ("14/08/2027", 180), ("14 AUG '27", 0)])
@@ -411,3 +415,40 @@ def test_awkward_date_stamps(stamp, turn):
     image = Image.new("RGB", (900, 700), "#7d8f9a")
     ImageDraw.Draw(image).text((560, 600), stamp, fill="#ffdd33", font=ImageFont.load_default(40))
     assert agent._has_date(agent._read_locally(png(image.rotate(turn, expand=True))))
+
+
+class FakeOpenAI:
+    """Follows the Responses API: chooses one check, then submits. Fails if given an error."""
+
+    def __init__(self, error=None):
+        self.error, self.requests = error, []
+        self.responses = Obj(create=self.create)
+
+    def create(self, **request):
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        name, arguments = ("check_expiry", "") if len(self.requests) == 1 else (
+            "submit_findings", json.dumps(FakeClient().findings))
+        return Obj(output_text="", output=[Obj(type="reasoning"), Obj(type="function_call", call_id=f"c{len(self.requests)}",
+                                                                      name=name, arguments=arguments)])
+
+
+def test_openai_is_used_first():
+    openai, nvidia = FakeOpenAI(), FakeClient()
+    nvidia.chat.completions.create = None  # would crash if it were called
+    report = run("good.pdf", {"openai": openai, "nvidia": nvidia})
+    assert report["result"] == "Pass", report
+    assert "The document was read by gpt-6-luna" in report["steps"] and "AI chose check_expiry" in report["steps"]
+    assert [item["type"] for item in openai.requests[1]["input"][2:]] == ["function_call", "function_call_output"]
+    assert all(request["store"] is False for request in openai.requests)
+
+
+def test_nvidia_takes_over_without_waiting_when_openai_has_no_credit(monkeypatch):
+    from openai import RateLimitError
+    monkeypatch.setattr(agent.time, "sleep", lambda seconds: pytest.fail("should not wait"))
+    error = RateLimitError.__new__(RateLimitError)
+    error.code = "insufficient_quota"
+    report = run("good.pdf", {"openai": FakeOpenAI(error), "nvidia": FakeClient()})
+    assert report["result"] == "Pass" and any("nemotron-3-ultra" in step for step in report["steps"]), report
+    assert run("good.pdf", {"openai": FakeOpenAI(error)})["result"] == "Incomplete"
