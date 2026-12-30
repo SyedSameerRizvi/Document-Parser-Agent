@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- Restrict resources to local viewer assets and in-memory document content. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src data: blob:; font-src data: blob:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Document review</title>
+  <!-- Load the compiled viewer styles and entry point. -->
+  <link rel="stylesheet" href="dist/review.css">
+  <script type="module" src="dist/review.js"></script>
+</head>
+<body>
+  <!-- The viewer populates this list with one button per finding. -->
+  <aside aria-label="Findings"></aside>
+  <main>
+    <!-- Display the current location, navigation controls and zoom level. -->
+    <header>
+      <strong id="format"></strong>
+      <span id="location" role="status">Opening file…</span>
+      <nav aria-label="Page navigation"></nav>
+      <div id="zoom">
+        <button title="Zoom out" aria-label="Zoom out">−</button>
+        <button title="Fit width">Fit</button>
+        <button title="Zoom in" aria-label="Zoom in">+</button>
+      </div>
+    </header>
+    <!-- Place rendered pages and issue highlights inside one scrollable region. -->
+    <div id="viewport" tabindex="0" role="region" aria-label="Document">
+      <div id="paper"></div>
+    </div>
+    <!-- Excel worksheet tabs appear here when a workbook opens. -->
+    <footer aria-label="Worksheets"></footer>
+  </main>
+</body>
+</html>

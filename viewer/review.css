@@ -1,0 +1,75 @@
+@import 'eatsheet/eatsheet.css';
+
+/* Light and dark colours shared by the issue list and document controls. */
+:root {
+  font: 14px/1.45 "Segoe UI", sans-serif;
+  --ink:#192536; --dim:#56677b; --line:#d6dee7; --panel:white;
+  --desk:#e8edf2; --blue:#185a9c; --selected:#edf5ff; --red:#b52631; --orange:#985200;
+}
+:root.dark {
+  --ink:#eef3f9; --dim:#b1bfce; --line:#374251; --panel:#1e252f;
+  --desk:#111720; --blue:#91c6ff; --selected:#253b54; --red:#ff9696; --orange:#fabb72;
+}
+/* Side-by-side layout with an independently scrolling list. */
+body {
+  margin:0; display:grid; gap:16px; grid-template-columns:minmax(300px,31%) minmax(0,1fr);
+  height:100vh; color:var(--ink);
+}
+aside, main {background:var(--panel); border:1px solid var(--line); border-radius:12px; min-height:0}
+aside {overflow:auto}
+/* Button states and keyboard focus indicators. */
+button {border:0; background:none; font:inherit; color:inherit; cursor:pointer; border-radius:6px; padding:5px 10px}
+button:hover {background:var(--selected); color:var(--blue)}
+button:disabled {opacity:.35; cursor:default}
+:focus-visible {outline:2px solid var(--blue); outline-offset:-3px}
+/* Issue numbers, severity colours and details for the selected finding. */
+aside h2 {margin:0; padding:14px 16px; font-size:14px; position:sticky; top:0; background:var(--panel); border-bottom:1px solid var(--line)}
+aside h2:first-child {border-radius:12px 12px 0 0}
+aside button {display:grid; width:100%; grid-template-columns:25px auto; gap:5px 10px; padding:15px 14px; text-align:left; border-radius:0; border-bottom:1px solid var(--line); overflow-wrap:anywhere}
+aside button[aria-pressed=true] {background:var(--selected); box-shadow:inset 3px 0 var(--blue)}
+aside b {color:var(--red); background:color-mix(in srgb,currentColor 11%,transparent); border-radius:6px; text-align:center; line-height:24px; align-self:start}
+aside b.review {color:var(--orange)}
+aside small, aside span {grid-column:2; color:var(--dim)}
+aside small {font-size:12.5px}
+aside span {display:none}
+aside button[aria-pressed=true] span {display:block; margin:3px 0}
+/* Document toolbar with location, navigation and zoom. */
+main {display:flex; flex-direction:column; overflow:hidden}
+main>header, main>footer, nav, #zoom {display:flex; align-items:center; gap:4px}
+main>header, main>footer {padding:7px 10px; gap:10px}
+main>header {border-bottom:1px solid var(--line); flex-wrap:wrap}
+#format {font-size:12px; letter-spacing:.04em}
+#location {font-size:13px; color:var(--dim); flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
+nav, #zoom {white-space:nowrap; font-size:13px}
+#zoom button:first-child, #zoom button:last-child, nav button {font-size:19px; line-height:20px}
+/* Scrollable worksheet tabs and the active sheet indicator. */
+main>footer {overflow:auto; border-top:1px solid var(--line); padding:0 10px}
+main>footer:empty, nav:empty {display:none}
+main>footer button {white-space:nowrap; border-radius:0; padding:11px 16px}
+main>footer [aria-pressed=true] {color:var(--blue); box-shadow:inset 0 -3px var(--blue); font-weight:600}
+/* Scrollable document area with a white page in either theme. */
+#viewport {background:var(--desk); overflow:auto; flex:1; padding:14px; scroll-padding:35px}
+#paper {position:relative; width:max-content; background:white; margin:0 auto; color:#171c23; box-shadow:0 2px 9px #0002}
+#paper>img, #paper>canvas {display:block}
+/* Page spacing for the Word renderer. */
+#paper .docx-wrapper {padding:0; background:var(--desk)}
+#paper .docx-wrapper>section.docx {box-shadow:none; margin-bottom:16px}
+#paper .docx-wrapper>section.docx:last-child {margin-bottom:0}
+/* Keep spreadsheet row and column labels visible during scrolling. */
+#paper .eatsheet-grid td {padding:0 5px}
+.eatsheet-grid th {position:sticky; top:0; background:#f2f5f7; color:#55606c; font:13px/26px "Segoe UI",sans-serif; border:1px solid #d6dee4; z-index:1}
+.eatsheet-grid tbody th {left:0; top:auto}
+/* Issue outlines and stronger emphasis on the selected target. */
+#paper .box {position:absolute; pointer-events:none}
+#paper .flag {outline:2px solid var(--mark); outline-offset:-2px; box-shadow:inset 0 0 0 200vmax color-mix(in srgb,var(--mark) 11%,transparent)}
+#paper .active {outline-width:3px; box-shadow:inset 0 0 0 200vmax color-mix(in srgb,var(--mark) 24%,transparent)}
+#paper .broad {box-shadow:none}
+#paper mark.flag {color:inherit; background:transparent; outline:0; border-bottom:2px solid var(--mark)}
+/* Stack findings above the document on small screens. */
+@media(max-width:760px) {
+  body {grid-template-columns:minmax(0,1fr); grid-template-rows:235px minmax(0,1fr); gap:10px}
+  main>header {gap:3px}
+  #location {flex-basis:70%; order:3}
+  #format {margin-right:auto}
+  #viewport {padding:7px}
+}

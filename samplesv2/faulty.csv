@@ -1,0 +1,21 @@
+﻿Title,Cleaning Supplies Order,,,,,
+Issued by,Brightleaf Services Ltd,,,,,
+Date,2024-02-16,,,,,
+Valid until,2024-03-31,,,,,
+Ref,PO-2416  /  West depot  /  GBP,,,,,
+,,,,,,
+Stock code,Description,Pack size,Quantity,Unit price,Line total,Allocation
+MF-420,"Microfibre cloths, blue",Pack of 10,12,6.45,77.40,Housekeeping
+GL-205,"Glass cleaner, unscented",5 L,8,9.95,79.60,Office team
+LS-112,"Recycled liners, 90 L",Roll of 50,20,5.60,112.00,West depot
+DS-617,,1 L,36,3.15,113.40,Washrooms
+FT-320,"Floor pad, red, 16 inch",Box of 5,3,22.75,68.25,Machine store
+HD-094,"Nitrile gloves, medium",Box of 100,18,7.80,140.40,Housekeeping
+TP-668,Folded hand towels,Case of 20,10,18.90,189.00,Washrooms
+BT-288,"Trigger bottle, clear",750 mL,12,1.85,22.20,Office team
+SP-182,Spill control granules,10 kg,2,19.40,38.80,Loading bay
+LS-112,"Recycled liners, 90 L",Roll of 50,20,5.60,112.00,West depot
+MP-841,"Socket mop head, green",Each,16,3.65,58.40,Kitchen
+CL-443,Neutral floor detergent,5 L,6,13.60,81.60,Machine store
+WC-052,"Caution sign, folding",Each,4,11.50,46.00,West depot
+Total,,,,,1027.05,
