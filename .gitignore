@@ -5,3 +5,5 @@ __pycache__/
 .venv/
 Task_Document_Parser.docx
 datasets/
+viewer/node_modules/
+viewer/public/dist/

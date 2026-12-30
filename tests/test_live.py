@@ -6,12 +6,15 @@ from pathlib import Path
 
 import pytest
 
+# Import the project agent so it can load the configured API keys.
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 import agent
 
+# Skip paid or remote model requests when neither service has credentials.
 pytestmark = pytest.mark.skipif(not (os.getenv("OPENAI_API_KEY") or os.getenv("NVIDIA_API_KEY")), reason="no API key is set")
 
+# Expected issue text for each sample. Empty lists identify the passing examples.
 EXPECTED = {
     "good.pdf": [], "good.docx": [], "good.xlsx": [], "good.csv": [], "good.png": [], "good.jpg": [],
     "faulty.pdf": ["'Payment Terms' is missing", "wrong order", "logo", "Expired", "Conflicting"],
@@ -37,6 +40,7 @@ EXPECTED = {
 }
 
 
+# Check each sample once per test module and reuse its live report.
 @pytest.fixture(scope="module")
 def reports():
     with ThreadPoolExecutor(4) as pool:  # four at a time stays under the free API limit
@@ -45,6 +49,7 @@ def reports():
         return {name: job.result() for name, job in jobs.items()}
 
 
+# Verify the final status and every expected problem for this file.
 @pytest.mark.parametrize("name", EXPECTED)
 def test_sample(reports, name):
     report = reports[name]

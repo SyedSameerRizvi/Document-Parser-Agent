@@ -1,4 +1,5 @@
 """Creates the made-up sample files in samples/. Run: python make_samples.py"""
+# Libraries for writing the original examples in each supported file format.
 import csv
 import io
 from pathlib import Path
@@ -10,14 +11,17 @@ from docx.oxml.ns import qn
 from openpyxl import Workbook
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+# Use the same fictional issuer across the original sample set.
 OUT = Path(__file__).parent / "samples"
 COMPANY = "Brightleaf Services Ltd"
 
 
+# ---------- Shared image assets and PDF template ----------
 def font(size):
     return ImageFont.load_default(size)
 
 
+# Draw the same logo used by the PDF template check.
 def logo():
     image = Image.new("RGB", (160, 160), "white")
     draw = ImageDraw.Draw(image)
@@ -28,6 +32,7 @@ def logo():
     return buffer.getvalue()
 
 
+# Build a service agreement from an ordered list of sections and an optional logo.
 def pdf(name, sections, reference, with_logo=True):
     document = pymupdf.open()
     page = document.new_page()
@@ -37,6 +42,7 @@ def pdf(name, sections, reference, with_logo=True):
     page.insert_text((50, 125), "Service Agreement", fontsize=20)
     page.insert_text((50, 150), f"Reference: {reference}", fontsize=11)
     page.insert_text((50, 167), "Date: 1 December 2026", fontsize=11)
+    # Leave space for each section body before placing the next heading.
     y = 205
     for number, (heading, body) in enumerate(sections, 1):
         page.insert_text((50, y), f"{number}. {heading}", fontsize=13)
@@ -46,12 +52,14 @@ def pdf(name, sections, reference, with_logo=True):
     document.save(OUT / name)
 
 
+# Reuse the same section text so missing and reordered sections stand out in tests.
 PARTIES = ("Parties", f"This agreement is between {COMPANY} and Harbour Lane Bakery.")
 SCOPE = ("Scope of Work", "Brightleaf will clean the bakery's shop floor and windows twice a week.")
 PAYMENT = ("Payment Terms", "The client pays 450 USD per month within 30 days of each invoice.")
 SIGNATURES = ("Signatures", "Signed for agreement BLS-2026-014 by Maria Okafor (Brightleaf) and Tom Reyes (Harbour Lane Bakery).")
 
 
+# ---------- Image samples for OCR and date checks ----------
 def picture(name, title, issuer, stamp, kind):
     """A drawn warehouse shelf with a small date stamp in the corner."""
     image = Image.new("RGB", (1000, 700), "#d9e2e8")
@@ -63,15 +71,18 @@ def picture(name, title, issuer, stamp, kind):
     draw.rectangle((60, 40, 940, 200), fill="white", outline="#333333", width=3)
     draw.text((90, 60), title, fill="#111111", font=font(48))
     draw.text((90, 135), issuer, fill="#333333", font=font(32))
+    # Leave the corner empty when the sample should fail the date stamp check.
     if stamp:
         draw.text((640, 645), stamp, fill="#ffdd33", font=font(26))
     image.save(OUT / name, kind)
 
 
+# ---------- Word comments, revisions and policy samples ----------
 def comment(document, paragraph, text):
     document.add_comment(paragraph.runs, text=text, author="Reviewer", initials="R")
 
 
+# Write a real revision element so the checker can distinguish additions from deletions.
 def tracked(paragraph, text, tag="w:ins"):
     """Adds text as a tracked change: w:ins for added text, w:del for deleted text."""
     change = OxmlElement(tag)
@@ -84,6 +95,7 @@ def tracked(paragraph, text, tag="w:ins"):
     paragraph._p.append(change)
 
 
+# Create two versions of the policy using the same headings and issuer.
 def docx(name, faulty):
     document = Document()
     document.core_properties.author = ""
@@ -95,6 +107,7 @@ def docx(name, faulty):
     document.add_heading("Purpose", 1)
     document.add_paragraph("All staff complete safety training in their first month.")
     document.add_heading("Contact", 1)
+    # Plant draft text, an open comment, a tracked insertion and conflicting policy numbers.
     if faulty:
         document.add_paragraph("Questions go to [Insert name] in the training team.")
         document.add_paragraph("Training budget: TBD")
@@ -107,10 +120,12 @@ def docx(name, faulty):
     document.save(OUT / name)
 
 
+# ---------- Matching spreadsheet and CSV examples ----------
 def rows(faulty):
     items = [["INV-01", "Mop heads", 10, 45.50], ["INV-02", "Window cleaner", 6, 27.00],
              ["INV-03", "Gloves", 20, 60.00], ["INV-04", "Bin bags", 15, 22.50]]
     total = 155.00
+    # Introduce three independent errors in the order data.
     if faulty:
         items[2][1] = None  # empty required cell
         items.append(list(items[0]))  # duplicate row
@@ -120,6 +135,7 @@ def rows(faulty):
             ["Item ID", "Item", "Quantity", "Cost"], *items, ["Total", None, None, total]]
 
 
+# Write the order as an Excel worksheet without a default software author.
 def xlsx(name, faulty):
     book = Workbook()
     book.active.title = "Order"
@@ -129,6 +145,7 @@ def xlsx(name, faulty):
     book.save(OUT / name)
 
 
+# Write the same values as CSV to test both readers against identical records.
 def csv_file(name, faulty):
     with open(OUT / name, "w", newline="", encoding="utf-8") as file:
         csv.writer(file).writerows(rows(faulty))
@@ -136,6 +153,7 @@ def csv_file(name, faulty):
 
 # ---------- more faulty files, each with its own mix of problems ----------
 
+# Exercise page-specific checks on an agreement with a second page.
 def two_page_agreement(name):
     """The second page has no header or footer, the client's name is misspelled and the one-year term is over."""
     document = pymupdf.open()
@@ -161,6 +179,7 @@ def two_page_agreement(name):
     document.save(OUT / name)
 
 
+# Use a quotation to test a complete mismatch with the agreement template.
 def quotation(name):
     """Does not follow the company template, has no date, and the offer has expired."""
     document = pymupdf.open()
@@ -175,6 +194,7 @@ def quotation(name):
     document.save(OUT / name)
 
 
+# Rasterize the source PDF so that extracting text requires OCR.
 def scanned(name, source):
     """A picture of a page, slightly turned, like a real scan. It holds no text that can be selected."""
     picture = pymupdf.open(OUT / source)[0].get_pixmap(dpi=130)
@@ -186,6 +206,7 @@ def scanned(name, source):
     document.save(OUT / name)
 
 
+# Test whether missing metadata and unfinished wording are found together.
 def proposal_docx(name):
     """An unfinished draft without an author or a date."""
     document = Document()
@@ -201,6 +222,7 @@ def proposal_docx(name):
     document.save(OUT / name)
 
 
+# Give the agent two versions of the same meeting details to compare.
 def minutes_docx(name):
     """Gives two dates for one meeting and spells the chair's name in two ways."""
     document = Document()
@@ -217,6 +239,7 @@ def minutes_docx(name):
     document.save(OUT / name)
 
 
+# Keep certificate and cost problems on separate worksheets to test locations.
 def certificates_xlsx(name):
     """Expired certificates and an empty cell on one sheet, a repeated row and a wrong total on the other."""
     book = Workbook()
@@ -228,6 +251,7 @@ def certificates_xlsx(name):
                 ["S-01", "Amina Khan", "First aid", "2027-05-31"], ["S-02", "Tom Reyes", "Working at height", "2025-02-28"],
                 ["S-03", "Lena Fischer", None, "2028-01-15"], ["S-04", "Omar Haddad", "Fire warden", "2024-09-30"]]:
         sheet.append(row)
+    # Repeat a booking without including it in the stated total.
     costs = book.create_sheet("Course costs")
     for row in [["Course", "Places", "Cost"], ["First aid", 6, 480], ["Fire warden", 4, 300], ["Working at height", 3, 390],
                 ["Fire warden", 4, 300], ["Total", None, 1170]]:
@@ -235,6 +259,7 @@ def certificates_xlsx(name):
     book.save(OUT / name)
 
 
+# Test a missing amount alongside incorrect group and overall totals.
 def expenses_csv(name):
     """No issuer, a wrong subtotal, a wrong total and a missing amount."""
     with open(OUT / name, "w", newline="", encoding="utf-8") as file:
@@ -245,6 +270,7 @@ def expenses_csv(name):
             ["Subtotal", "", "46.00"], ["Grand total", "", "163.40"]])
 
 
+# ---------- Image examples with dated and undated objects ----------
 def badge(name):
     """A contractor badge that has expired."""
     image = Image.new("RGB", (640, 900), "#1f7a4d")
@@ -260,6 +286,7 @@ def badge(name):
     image.save(OUT / name, "PNG")
 
 
+# Exercise the best-before label on packaging.
 def label(name):
     """A package label whose best before date has passed."""
     image = Image.new("RGB", (1000, 640), "#c99b63")
@@ -274,6 +301,7 @@ def label(name):
     image.save(OUT / name, "JPEG", quality=92)
 
 
+# Put the expiry evidence on the inspection tag.
 def extinguisher_tag(name):
     """A fire extinguisher with an inspection tag that is out of date."""
     image = Image.new("RGB", (1000, 800), "#e6e2da")
@@ -293,6 +321,7 @@ def extinguisher_tag(name):
     image.save(OUT / name, "JPEG", quality=92)
 
 
+# Reuse the same permit design for current and expired dates.
 def parking_permit(name, stamp):
     image = Image.new("RGB", (1000, 640), "#24476b")
     draw = ImageDraw.Draw(image)
@@ -307,6 +336,7 @@ def parking_permit(name, stamp):
     image.save(OUT / name, "PNG")
 
 
+# Use a month and year stamp to exercise end-of-month expiry.
 def first_aid_box(name, stamp):
     image = Image.new("RGB", (1000, 720), "#dfe7df")
     draw = ImageDraw.Draw(image)
@@ -322,6 +352,7 @@ def first_aid_box(name, stamp):
     image.save(OUT / name, "JPEG", quality=92)
 
 
+# Vary the camera timestamp independently of the parcel scene.
 def delivery_photo(name, stamp):
     """Like a phone photo: a parcel on a doorstep, a bit crooked and soft. The stamp is added by the camera."""
     image = Image.new("RGB", (1200, 900), "#b9b2a6")
@@ -341,6 +372,7 @@ def delivery_photo(name, stamp):
     image.save(OUT / name, "JPEG", quality=85)
 
 
+# Test a readable safety notice with no date anywhere in the image.
 def poster(name):
     """A safety notice that nobody dated."""
     image = Image.new("RGB", (800, 1000), "#ffd21f")
@@ -354,6 +386,7 @@ def poster(name):
     image.save(OUT / name, "PNG")
 
 
+# Create image pairs with current, expired and absent stamps.
 def more_images():
     extinguisher_tag("faulty_extinguisher.jpg")
     parking_permit("faulty_parking_permit.png", "EXPIRES 31/10/2025")
@@ -365,6 +398,7 @@ def more_images():
     poster("faulty_poster.png")
 
 
+# Generate the additional failure cases after their source files exist.
 def more_faulty_files():
     two_page_agreement("faulty_school_agreement.pdf")
     quotation("faulty_wrong_template.pdf")
@@ -376,28 +410,35 @@ def more_faulty_files():
     badge("faulty_badge.png")
     label("faulty_label.jpg")
     picture("faulty_no_date.jpg", "Forklift Inspection", f"Inspected by {COMPANY}", None, "JPEG")
+    # Truncate a valid workbook to simulate a damaged upload.
     (OUT / "faulty_damaged.xlsx").write_bytes((OUT / "good.xlsx").read_bytes()[:2000])
 
 
+# ---------- Rebuild the original samples and template logo ----------
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     (Path(__file__).parent / "template_logo.png").write_bytes(logo())
+    # Generate the passing agreement and a version with several template violations.
     pdf("good.pdf", [PARTIES, SCOPE, PAYMENT, ("Validity", "This agreement is valid until 31 December 2030."), SIGNATURES],
         "BLS-2026-014")
     pdf("faulty.pdf", [PARTIES, SCOPE, SIGNATURES, ("Validity", "This agreement is valid until 31 March 2024.")],
         "BLS-2026-041", with_logo=False)
+    # Cover valid, absent and expired image dates.
     picture("good.png", "Fire Safety Certificate", f"Issued by {COMPANY}", "VALID UNTIL 31/12/2030", "PNG")
     picture("faulty.png", "Fire Safety Certificate", f"Issued by {COMPANY}", None, "PNG")
     picture("good.jpg", "Warehouse Inspection", f"Inspected by {COMPANY}", "15 DEC 2026", "JPEG")
     picture("faulty.jpg", "Warehouse Inspection Pass", f"Issued by {COMPANY}", "EXPIRES 14/08/2024", "JPEG")
+    # Write paired Word, Excel and CSV samples.
     docx("good.docx", False)
     docx("faulty.docx", True)
     xlsx("good.xlsx", False)
     xlsx("faulty.xlsx", True)
     csv_file("good.csv", False)
     csv_file("faulty.csv", True)
+    # Exercise blank content and a misleading file extension.
     Document().save(OUT / "blank.docx")
     (OUT / "wrong_extension.pdf").write_bytes((OUT / "good.png").read_bytes())
+    # Build the cases that depend on the base examples.
     more_faulty_files()
     more_images()
     print(f"Created {len(list(OUT.iterdir()))} files in {OUT}")
