@@ -5,6 +5,11 @@ checks for that type, and reports **Pass**, **Fail** or **Incomplete** with what
 
 Built with Python, Streamlit, OpenAI's GPT-6 Luna, NVIDIA's open Nemotron models as a free backup, and RapidOCR.
 
+**Try it online: https://document-parser-agent.streamlit.app/**
+
+No files of your own? The app comes with sample documents. Under **Try sample documents (v2)**, pick one or more, such as
+`good.pdf` and `faulty.pdf`, then click **Check documents**. There are PDF, Word, Excel, CSV and image samples, all made up.
+
 ## Setup
 
 You need Python 3.12 and at least one API key:
