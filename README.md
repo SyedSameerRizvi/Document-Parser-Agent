@@ -33,12 +33,16 @@ Then start the app:
 streamlit run app.py
 ```
 
-Upload files from `samples/` to try it. Click a file in the list to open it next to its results, with each issue marked in red
+Under **Try sample documents (v2)**, select `good.pdf` and `faulty.pdf`, then click **Check documents** to compare
+results without uploading anything. The picker includes all files in `samplesv2/`, including Word documents,
+images and spreadsheets. You can also check samples alongside your own uploads.
+
+Click a file in the list to open it next to its results, with each issue marked in red
 and numbered to match the list. Items to review are orange. **Clear** removes the files and results, and the
 button at the top right switches between light and dark mode. Each issue also
 says why it is a problem.
 
-The `good` files pass. The others fail, each for its own reasons:
+The original `samples/` test files have these expected results. The `good` files pass.
 
 | Sample | What is wrong with it |
 |---|---|
@@ -116,6 +120,7 @@ with a missing detail. Each document was read twice.
 ## Tests
 
 ```
+python -m pytest tests/test_app.py        (checks the built-in sample picker offline)
 python -m pytest tests/test_checks.py     (fast, no API key needed)
 python -m pytest tests/test_preview.py    (fast, checks the highlighting)
 python -m pytest tests/test_live.py       (runs the real agent on every sample)

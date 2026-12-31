@@ -13,6 +13,8 @@ from preview import build_preview, viewer_data
 
 # ---------- Viewer location, status labels and interface styles ----------
 VIEWER = Path(__file__).parent / "viewer" / "public"
+SAMPLES = {path.name: path for path in (Path(__file__).parent / "samplesv2").glob("*")
+           if path.is_file() and path.suffix[1:].lower() in checks.EXTENSIONS}
 
 LOOKS = {"Pass": (":material/check_circle:", "green"), "Fail": (":material/cancel:", "red"),
          "Incomplete": (":material/warning:", "orange")}
@@ -236,14 +238,19 @@ st.html(STYLE)
 show_header()
 reports = st.session_state.get("reports")
 # Collapse the file picker after checking so the review has room on screen.
-with st.expander("Change uploads") if reports else st.container(key="upload"):
+with st.expander("Change documents") if reports else st.container(key="upload"):
     st.caption("Use made-up samples only. Checks can send document text and images to OpenAI or NVIDIA.")
-    files = st.file_uploader("Documents (PDF, PNG, JPG, DOCX, XLSX, CSV)", accept_multiple_files=True,
-                             key=f"files{st.session_state.get('round', 0)}", on_change=forget_results)
+    batch = st.session_state.get("round", 0)
+    uploads = st.file_uploader("Documents (PDF, PNG, JPG, DOCX, XLSX, CSV)", accept_multiple_files=True,
+                               key=f"files{batch}", on_change=forget_results)
+    samples = st.multiselect("Try sample documents (v2)", sorted(SAMPLES),
+                             placeholder="Choose one or more samples, or search by file type",
+                             key=f"samples{batch}", on_change=forget_results)
+    empty = not uploads and not samples
     with st.container(horizontal=True):
-        check = st.button("Check documents", type="primary", disabled=not files, icon=":material/fact_check:")
+        check = st.button("Check documents", type="primary", disabled=empty, icon=":material/fact_check:")
         if not reports:
-            st.button("Clear", on_click=clear, disabled=not files, icon=":material/delete:")
+            st.button("Clear", on_click=clear, disabled=empty, icon=":material/delete:")
     if not reports:
         with st.expander("What gets checked"):
             st.markdown(CHECKED)
@@ -251,10 +258,12 @@ with st.expander("Change uploads") if reports else st.container(key="upload"):
 # ---------- Batch processing ----------
 if check:
     forget_results()
+    files = [(file.name, file.getvalue()) for file in uploads]
+    files.extend((name, SAMPLES[name].read_bytes()) for name in samples)
     reports, progress = [], st.progress(0.0, f"Checking {count(len(files), 'document')}...")
     # Check up to three files at a time and collect results in upload order.
     with ThreadPoolExecutor(3) as pool:
-        for report in pool.map(lambda file: check_document(file.name, file.getvalue()), files):
+        for report in pool.map(lambda file: check_document(*file), files):
             reports.append(report)
             progress.progress(len(reports) / len(files), f"Checked {len(reports)} of {count(len(files), 'document')}")
     progress.empty()
