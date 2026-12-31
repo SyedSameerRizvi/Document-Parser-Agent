@@ -1,9 +1,0 @@
-.env
-.env.example
-__pycache__/
-.pytest_cache/
-.venv/
-Task_Document_Parser.docx
-datasets/
-viewer/node_modules/
-viewer/public/dist/
